@@ -8324,7 +8324,7 @@ function dbRowToForumThread(row, profile) {
     pinned: !!row.pinned,
     membersOnlyUntil: row.members_only_until || null, // guests can't read while this is in the future
     views: row.view_count || 0,
-    replies: 0, // live count comes from repliesByThread length
+    replies: Number(row.reply_count) || 0, // trigger-maintained; the loaded replies array overrides once a thread is opened
     time: row.created_at ? new Date(row.created_at).getTime() : Date.now(),
     editedAt: row.updated_at && row.created_at && row.updated_at !== row.created_at ? new Date(row.updated_at).getTime() : null,
     posts: [], // legacy field — replies live in repliesByThread
@@ -8999,7 +8999,14 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
   const [forumShareMenu, setForumShareMenu] = useState(null); // "thread_id" or "reply_threadId_idx"
 
   // Live reply count from the DB-backed repliesByThread map.
-  const getReplyCount = (thread) => ((repliesByThread || {})[thread.id] || []).length;
+  // Loaded replies win (exact, includes nesting); before a thread has been
+  // opened fall back to the server-maintained reply_count so cards don't
+  // show 0 for threads that have replies.
+  const getReplyCount = (thread) => {
+    const loaded = (repliesByThread || {})[thread.id];
+    if (Array.isArray(loaded) && (loaded.length > 0 || thread.replies === 0)) return loaded.length;
+    return Math.max(Number(thread.replies) || 0, Array.isArray(loaded) ? loaded.length : 0);
+  };
 
   // Live view count — formatted from the persisted view_count on the
   // thread row. Bumped via `onBumpForumThreadView` (RPC at the root,
