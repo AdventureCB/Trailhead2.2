@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, useDeferredValue, memo } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
-import { Heart, MessageCircle, MapPin, Clock, Mountain, ChevronRight, ChevronLeft, ChevronDown, Search, Plus, Home, Compass, Map, Wrench, Trophy, AlertTriangle, Navigation, Star, Share2, Bookmark, MoreHorizontal, MoreVertical, ArrowUp, ArrowDown, ArrowRight, Users, Radio, CloudSun, CheckCircle, Target, Gift, ChevronUp, ExternalLink, Lock, Globe, Shield, ShieldCheck, UserPlus, UserCheck, Settings, Camera, Eye, EyeOff, X, Bell, ThumbsUp, UserPlus as UserPlusIcon, AtSign, Mail, Send, Image, Smartphone, Trash2, Edit2, Edit3, Award, Zap, TrendingUp, Flame, DollarSign, Route, Video, Play, Maximize2, Minimize2, LogOut, Binoculars, Layers, Tent, BookOpen, Link2, PlusSquare, Disc, Cog, MoveVertical, CircleDashed, Anchor, Tag, Flag, FileText, ZoomIn, ZoomOut, Crop, BarChart3, RefreshCw, CloudOff } from "lucide-react";
+import { ThumbsDown, VolumeX, Volume2, Heart, MessageCircle, MapPin, Clock, Mountain, ChevronRight, ChevronLeft, ChevronDown, Search, Plus, Home, Compass, Map, Wrench, Trophy, AlertTriangle, Navigation, Star, Share2, Bookmark, MoreHorizontal, MoreVertical, ArrowUp, ArrowDown, ArrowRight, Users, Radio, CloudSun, CheckCircle, Target, Gift, ChevronUp, ExternalLink, Lock, Globe, Shield, ShieldCheck, UserPlus, UserCheck, Settings, Camera, Eye, EyeOff, X, Bell, ThumbsUp, UserPlus as UserPlusIcon, AtSign, Mail, Send, Image, Smartphone, Trash2, Edit2, Edit3, Award, Zap, TrendingUp, Flame, DollarSign, Route, Video, Play, Maximize2, Minimize2, LogOut, Binoculars, Layers, Tent, BookOpen, Link2, PlusSquare, Disc, Cog, MoveVertical, CircleDashed, Anchor, Tag, Flag, FileText, ZoomIn, ZoomOut, Crop, BarChart3, RefreshCw, CloudOff } from "lucide-react";
 import { supabase, SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from "./supabase-client.js";
 import { registerNativePush, logoutNativePush, requestNativePushPermission, getNativePushPermission, getNativePushStatus, optInNativePush, setNativePushTags, isNativePlatform, getPlatform, openOAuthUrl, closeInAppBrowser, NATIVE_OAUTH_REDIRECT, signInWithApple } from "./native-bridge.js";
 
@@ -4721,6 +4721,246 @@ const cardStyle = {
 };
 
 /* ─── Bottom Nav ─── */
+/* ─── ClipsScreen ─── vertical short-video feed (admin-only test). One
+   shared ranking from clips_feed(); member clips play from storage, YouTube
+   Shorts through the embed (via /yt.html on native). Watch time per slide
+   is reported with clip_event so the nightly recompute can shift topic
+   weights toward what people actually watch. */
+const CLIPS_SESSION = { id: null, muted: true };
+function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser }) {
+  const [clips, setClips] = useState(null);
+  const [active, setActive] = useState(0);
+  const [muted, setMuted] = useState(CLIPS_SESSION.muted);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState("");
+  const seenRef = useRef(new Set());
+  const containerRef = useRef(null);
+  const slideRefs = useRef({});
+  const activeRef = useRef({ idx: -1, startedAt: 0, clip: null });
+  if (!CLIPS_SESSION.id) CLIPS_SESSION.id = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now());
+  const native = typeof isNativePlatform === "function" && isNativePlatform();
+
+  const load = async (append) => {
+    if (append) setLoadingMore(true);
+    try {
+      const { data, error: err } = await supabase.rpc("clips_feed", { p_limit: 20, p_exclude: Array.from(seenRef.current) });
+      if (err) { setError(err.message); if (!append) setClips([]); return; }
+      const rows = Array.isArray(data) ? data : [];
+      rows.forEach(r => seenRef.current.add(r.id));
+      setClips(prev => append ? [...(prev || []), ...rows] : rows);
+    } catch (e) { setError("Couldn't load clips."); if (!append) setClips([]); }
+    finally { setLoadingMore(false); }
+  };
+  useEffect(() => { load(false); }, []);
+
+  // Report watch time for the slide we're leaving; 'view' for the new one.
+  const reportLeave = () => {
+    const a = activeRef.current;
+    if (!a.clip || !a.startedAt) return;
+    const ms = Date.now() - a.startedAt;
+    const dur = (a.clip.duration_s || 30) * 1000;
+    const ev = ms < 2500 ? "skip" : (ms >= dur * 0.9 ? "complete" : null);
+    supabase.rpc("clip_event", { p_clip_id: a.clip.id, p_event: "watch", p_ms: Math.min(ms, 600000), p_session: CLIPS_SESSION.id }).then(() => {}, () => {});
+    if (ev) supabase.rpc("clip_event", { p_clip_id: a.clip.id, p_event: ev, p_ms: ms, p_session: CLIPS_SESSION.id }).then(() => {}, () => {});
+  };
+  useEffect(() => {
+    if (!clips || !clips[active]) return;
+    if (activeRef.current.idx === active) return;
+    reportLeave();
+    activeRef.current = { idx: active, startedAt: Date.now(), clip: clips[active] };
+    supabase.rpc("clip_event", { p_clip_id: clips[active].id, p_event: "view", p_session: CLIPS_SESSION.id }).then(() => {}, () => {});
+    if (active >= clips.length - 4 && !loadingMore) load(true);
+  }, [active, clips]);
+  useEffect(() => () => reportLeave(), []);
+
+  // Which slide is on screen → IntersectionObserver on the snap container.
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root || !clips || clips.length === 0) return;
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach(en => { if (en.isIntersecting && en.intersectionRatio >= 0.6) { const i = Number(en.target.dataset.idx); if (!isNaN(i)) setActive(i); } });
+    }, { root, threshold: [0.6] });
+    Object.values(slideRefs.current).forEach(el => el && io.observe(el));
+    return () => io.disconnect();
+  }, [clips]);
+
+  const toggleMute = () => { CLIPS_SESSION.muted = !muted; setMuted(!muted); };
+  const like = async (c) => {
+    if (!currentUserId) return;
+    setClips(prev => prev.map(x => x.id === c.id ? { ...x, liked: !x.liked, likes: Math.max(0, (x.likes || 0) + (x.liked ? -1 : 1)) } : x));
+    const { error: err } = await supabase.rpc("clip_toggle_like", { p_clip_id: c.id });
+    if (err) setClips(prev => prev.map(x => x.id === c.id ? { ...x, liked: c.liked, likes: c.likes } : x));
+  };
+  const reject = async (c) => {
+    if (!isAdmin) return;
+    await supabase.rpc("admin_clip_set_status", { p_clip_id: c.id, p_status: "rejected" });
+    setClips(prev => prev.filter(x => x.id !== c.id));
+  };
+  const openSource = (c) => {
+    supabase.rpc("clip_event", { p_clip_id: c.id, p_event: "open", p_session: CLIPS_SESSION.id }).then(() => {}, () => {});
+    if (c.source === "trailhub" && c.post_id && onOpenPost) { onOpenPost(c.post_id); return; }
+    if (c.source === "youtube") { const u = `https://www.youtube.com/shorts/${c.source_id}`; if (native) openOAuthUrl(u); else window.open(u, "_blank", "noopener"); }
+  };
+  const ytSrc = (c) => {
+    const params = `autoplay=1&mute=${muted ? 1 : 0}&controls=0&loop=1&playlist=${encodeURIComponent(c.source_id)}&modestbranding=1`;
+    return native
+      ? `https://trailhead.lonepeakoverland.com/yt.html?v=${encodeURIComponent(c.source_id)}&${params}`
+      : `https://www.youtube-nocookie.com/embed/${encodeURIComponent(c.source_id)}?playsinline=1&rel=0&${params}`;
+  };
+  const btn = { display: "flex", flexDirection: "column", alignItems: "center", gap: 3, background: "none", border: "none", cursor: "pointer", padding: 6 };
+  const lbl = { fontFamily: sans, fontSize: 9, color: T.white, letterSpacing: 0.8, fontWeight: 700, textShadow: "0 1px 3px rgba(0,0,0,0.8)" };
+
+  if (clips === null) return <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: sans, fontSize: 11, color: T.tertiary }}>LOADING CLIPS…</div>;
+  if (clips.length === 0) return (
+    <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, textAlign: "center" }}>
+      <Video size={28} color={T.copper} />
+      <div style={{ fontFamily: sans, fontSize: 13, color: T.white, fontWeight: 700, marginTop: 10 }}>No clips yet</div>
+      <div style={{ fontFamily: serif, fontSize: 12, color: T.tertiary, marginTop: 6, lineHeight: 1.5 }}>{error || "Run a pull from Admin → Clips, or post a video to the feed."}</div>
+    </div>
+  );
+  return (
+    <div ref={containerRef} data-no-ptr style={{ flex: 1, minHeight: 0, overflowY: "auto", scrollSnapType: "y mandatory", background: "#000", WebkitOverflowScrolling: "touch" }}>
+      {clips.map((c, i) => {
+        const isActive = i === active;
+        const near = Math.abs(i - active) <= 1;
+        return (
+          <div key={c.id} data-idx={i} ref={el => { slideRefs.current[i] = el; }} style={{ height: "100%", scrollSnapAlign: "start", scrollSnapStop: "always", position: "relative", background: "#000", overflow: "hidden" }}>
+            {near ? (
+              c.source === "trailhub" && c.media_url ? (
+                <video src={c.media_url} poster={c.thumb_url || undefined} playsInline loop muted={muted} autoPlay={isActive} ref={el => { if (el) { if (isActive) { el.play().catch(() => {}); } else { el.pause(); } } }} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+              ) : isActive ? (
+                <iframe key={`${c.id}-${muted ? "m" : "u"}`} src={ytSrc(c)} title={c.title || "Clip"} allow="autoplay; encrypted-media; picture-in-picture" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", border: "none" }} />
+              ) : (
+                c.thumb_url ? <img src={c.thumb_url} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", opacity: 0.6 }} /> : null
+              )
+            ) : (c.thumb_url ? <img src={c.thumb_url} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", opacity: 0.4 }} /> : null)}
+            {isActive && muted && i === 0 && (
+              <button onClick={toggleMute} style={{ position: "absolute", top: "calc(env(safe-area-inset-top, 0px) + 70px)", left: 12, display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", borderRadius: 14, background: "rgba(0,0,0,0.6)", border: "none", color: T.white, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>TAP FOR SOUND</button>
+            )}
+            <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "40px 72px 18px 14px", background: "linear-gradient(transparent, rgba(0,0,0,0.75))", pointerEvents: "none" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6, pointerEvents: "auto" }}>
+                <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 800, letterSpacing: 1, padding: "2px 6px", borderRadius: 4, background: c.source === "trailhub" ? T.red : "rgba(255,255,255,0.18)", color: T.white }}>{c.source === "trailhub" ? "TRAILHUB" : "YOUTUBE"}</span>
+                {c.topic_label && <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 700, letterSpacing: 0.8, color: T.copper }}>{c.topic_label.toUpperCase()}</span>}
+                {isAdmin && c.explore && <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 700, letterSpacing: 0.8, color: T.green }}>EXPLORE</span>}
+              </div>
+              <div onClick={() => openSource(c)} style={{ fontFamily: sans, fontSize: 13, color: T.white, fontWeight: 700, lineHeight: 1.3, textShadow: "0 1px 3px rgba(0,0,0,0.8)", pointerEvents: "auto", cursor: "pointer" }}>{c.title || (c.source === "trailhub" ? "Member clip" : "Short")}</div>
+              <div style={{ fontFamily: serif, fontSize: 12, color: "rgba(255,255,255,0.85)", marginTop: 3, textShadow: "0 1px 3px rgba(0,0,0,0.8)" }}>{c.channel || ""}</div>
+            </div>
+            <div style={{ position: "absolute", right: 6, bottom: 24, display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
+              <button onClick={() => like(c)} style={btn}><Heart size={24} color={c.liked ? T.red : T.white} fill={c.liked ? T.red : "none"} strokeWidth={1.8} /><span style={lbl}>{c.likes || 0}</span></button>
+              <button onClick={toggleMute} style={btn}>{muted ? <VolumeX size={22} color={T.white} /> : <Volume2 size={22} color={T.white} />}<span style={lbl}>{muted ? "MUTED" : "SOUND"}</span></button>
+              <button onClick={() => openSource(c)} style={btn}><ExternalLink size={22} color={T.white} /><span style={lbl}>{c.source === "trailhub" ? "POST" : "OPEN"}</span></button>
+              {isAdmin && <button onClick={() => reject(c)} title="Not relevant — remove" style={btn}><ThumbsDown size={22} color={T.tertiary} /><span style={{ ...lbl, color: T.tertiary }}>REJECT</span></button>}
+            </div>
+          </div>
+        );
+      })}
+      {loadingMore && <div style={{ height: 60, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: sans, fontSize: 10, color: T.tertiary }}>LOADING…</div>}
+    </div>
+  );
+}
+
+/* ─── ClipsAdminPanel ─── topic weights / search terms / pull controls. */
+function ClipsAdminPanel({ onBack }) {
+  const [rows, setRows] = useState(null);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState("");
+  const [drafts, setDrafts] = useState({});
+  const [recent, setRecent] = useState([]);
+  const load = async () => {
+    const [{ data }, { data: rc }] = await Promise.all([
+      supabase.rpc("admin_clip_topic_stats"),
+      supabase.from("clips").select("id, source, title, channel, topic_key, status, views, likes, created_at").order("created_at", { ascending: false }).limit(40),
+    ]);
+    setRows(data || []); setRecent(rc || []);
+    const d = {}; (data || []).forEach(r => { d[r.key] = { terms: (r.terms || []).join("\n"), blocked: (r.blocked_words || []).join(", ") }; }); setDrafts(d);
+  };
+  useEffect(() => { load(); }, []);
+  const pull = async () => {
+    setBusy("pull"); setMsg("");
+    const { data, error } = await supabase.functions.invoke("clips-pull", { body: { max_searches: 30 } });
+    setBusy("");
+    if (error) { setMsg(error.message || "Pull failed"); return; }
+    if (data && data.error) { setMsg(data.error); return; }
+    setMsg(`Pulled ${data && data.added != null ? data.added : "?"} new clips.` + (data && data.log && data.log.length ? ` ${data.log[0]}` : ""));
+    load();
+  };
+  const recompute = async () => {
+    setBusy("re"); setMsg("");
+    const { error } = await supabase.rpc("admin_recompute_clip_topics", { p_total_searches: 30 });
+    setBusy("");
+    setMsg(error ? error.message : "Weights + pull budgets recomputed.");
+    load();
+  };
+  const saveTopic = async (r) => {
+    const d = drafts[r.key] || {};
+    setBusy(r.key);
+    const terms = d.terms.split("\n").map(x => x.trim()).filter(Boolean);
+    const blocked = d.blocked.split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
+    const { error } = await supabase.from("clip_topics").update({ terms, blocked_words: blocked, updated_at: new Date().toISOString() }).eq("key", r.key);
+    setBusy("");
+    setMsg(error ? error.message : `Saved ${r.label}.`);
+    load();
+  };
+  const toggle = async (r, field) => {
+    await supabase.from("clip_topics").update({ [field]: !r[field] }).eq("key", r.key);
+    load();
+  };
+  const setStatus = async (c, st) => { await supabase.rpc("admin_clip_set_status", { p_clip_id: c.id, p_status: st }); load(); };
+  const inputStyle = { width: "100%", boxSizing: "border-box", padding: "8px 10px", borderRadius: 6, background: T.darkBg, border: `1px solid ${T.charcoal}`, color: T.white, fontFamily: serif, fontSize: 12, outline: "none" };
+  const lbl = { fontFamily: sans, fontSize: 9, color: T.tertiary, letterSpacing: 1, fontWeight: 600, display: "block", marginBottom: 3 };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", minHeight: "100%" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "14px 16px", borderBottom: `1px solid ${T.charcoal}` }}>
+        <button onClick={onBack} style={{ background: "none", border: "none", cursor: "pointer", padding: 4 }}><ChevronLeft size={20} color={T.white} /></button>
+        <Video size={16} color={T.copper} />
+        <span style={{ fontFamily: sans, fontSize: 14, color: T.white, fontWeight: 700, letterSpacing: 0.8, flex: 1 }}>CLIPS</span>
+        <button onClick={recompute} disabled={!!busy} style={{ padding: "7px 10px", borderRadius: 6, background: "none", border: `1px solid ${T.copper}`, color: T.copper, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>{busy === "re" ? "…" : "RECOMPUTE"}</button>
+        <button onClick={pull} disabled={!!busy} style={{ padding: "7px 10px", borderRadius: 6, background: T.red, border: "none", color: T.white, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>{busy === "pull" ? "PULLING…" : "PULL NOW"}</button>
+      </div>
+      <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ fontFamily: serif, fontSize: 11, color: T.tertiary, lineHeight: 1.5 }}>One shared algorithm: topic <b style={{ color: T.white }}>weight</b> (0.3–2) comes from the last 14 days of watch time + likes and multiplies a clip's rank; the nightly pull spends more searches on heavier topics. <b style={{ color: T.white }}>Explore</b> topics (least-watched third) keep guaranteed feed slots + a minimum pull so the feed doesn't collapse into one niche. Native Trailhub clips get a 1.6× boost. Rejecting a clip in the feed removes it; edit terms here to steer what's pulled.</div>
+        {msg && <div style={{ fontFamily: sans, fontSize: 11, color: /fail|error|not set|unauthor/i.test(msg) ? T.red : T.green }}>{msg}</div>}
+        {rows === null ? <div style={{ fontFamily: sans, fontSize: 11, color: T.tertiary }}>Loading…</div> : rows.map(r => {
+          const d = drafts[r.key] || { terms: "", blocked: "" };
+          return (
+            <div key={r.key} style={{ background: T.darkCard, borderRadius: 12, padding: 12, border: `1px solid ${r.enabled ? T.charcoal : T.red + "40"}`, opacity: r.enabled ? 1 : 0.6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                <span style={{ fontFamily: sans, fontSize: 13, color: T.white, fontWeight: 700, flex: 1 }}>{r.label}</span>
+                <span title="weight" style={{ fontFamily: sans, fontSize: 11, color: T.copper, fontWeight: 800 }}>×{Number(r.weight).toFixed(2)}</span>
+                <button onClick={() => toggle(r, "explore")} style={{ padding: "3px 7px", borderRadius: 4, background: r.explore ? `${T.green}25` : "none", border: `1px solid ${r.explore ? T.green : T.charcoal}`, color: r.explore ? T.green : T.tertiary, fontFamily: sans, fontSize: 8, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>EXPLORE</button>
+                <button onClick={() => toggle(r, "enabled")} style={{ padding: "3px 7px", borderRadius: 4, background: "none", border: `1px solid ${T.charcoal}`, color: T.tertiary, fontFamily: sans, fontSize: 8, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>{r.enabled ? "ON" : "OFF"}</button>
+              </div>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontFamily: sans, fontSize: 10, color: T.tertiary, marginBottom: 8 }}>
+                <span>clips <b style={{ color: T.white }}>{r.clips_total}</b></span><span>rejected <b style={{ color: T.white }}>{r.clips_rejected}</b></span><span>views 14d <b style={{ color: T.white }}>{r.views_14d}</b></span><span>likes <b style={{ color: T.white }}>{r.likes_14d}</b></span><span>avg watch <b style={{ color: T.white }}>{r.avg_watch_pct != null ? r.avg_watch_pct + "%" : "—"}</b></span><span>next pull <b style={{ color: T.white }}>{r.pull_budget}</b> searches</span>
+              </div>
+              <label style={lbl}>SEARCH TERMS (ONE PER LINE, ROTATED)</label>
+              <textarea value={d.terms} onChange={e => setDrafts(prev => ({ ...prev, [r.key]: { ...d, terms: e.target.value } }))} rows={3} style={{ ...inputStyle, marginBottom: 6, resize: "vertical" }} />
+              <label style={lbl}>BLOCKED TITLE WORDS (COMMA-SEPARATED)</label>
+              <input value={d.blocked} onChange={e => setDrafts(prev => ({ ...prev, [r.key]: { ...d, blocked: e.target.value } }))} placeholder="e.g. giveaway, crypto" style={{ ...inputStyle, marginBottom: 8 }} />
+              <button onClick={() => saveTopic(r)} disabled={busy === r.key} style={{ padding: "8px 12px", borderRadius: 6, background: T.copper, border: "none", color: T.darkBg, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>{busy === r.key ? "…" : "SAVE"}</button>
+            </div>
+          );
+        })}
+        <div style={{ background: T.darkCard, borderRadius: 12, padding: 12, border: `1px solid ${T.charcoal}` }}>
+          <div style={{ fontFamily: sans, fontSize: 10, color: T.tertiary, letterSpacing: 1.5, fontWeight: 700, marginBottom: 8 }}>RECENT CLIPS</div>
+          {recent.map(c => (
+            <div key={c.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0", borderTop: `1px solid ${T.charcoal}` }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontFamily: sans, fontSize: 11, color: c.status === "approved" ? T.white : T.tertiary, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", textDecoration: c.status === "rejected" ? "line-through" : "none" }}>{c.title || "(untitled)"}</div>
+                <div style={{ fontFamily: sans, fontSize: 9, color: T.tertiary }}>{c.source} · {c.topic_key || "—"} · {c.views} views · {c.likes} likes</div>
+              </div>
+              {c.status === "approved"
+                ? <button onClick={() => setStatus(c, "rejected")} style={{ background: "none", border: `1px solid ${T.red}40`, color: T.red, fontFamily: sans, fontSize: 8, fontWeight: 700, padding: "3px 7px", borderRadius: 4, cursor: "pointer" }}>REJECT</button>
+                : <button onClick={() => setStatus(c, "approved")} style={{ background: "none", border: `1px solid ${T.green}40`, color: T.green, fontFamily: sans, fontSize: 8, fontWeight: 700, padding: "3px 7px", borderRadius: 4, cursor: "pointer" }}>RESTORE</button>}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function BottomNav({ active, onNav, isGuest, isAdmin, isBetaTester }) {
   // Ranks is gated to admins + opted-in beta testers
   // (profiles.is_beta_tester=true — the same flag formerly used for the
@@ -4733,6 +4973,7 @@ function BottomNav({ active, onNav, isGuest, isAdmin, isBetaTester }) {
     { key: "routes", label: "Maps", icon: Map },
     { key: "builds", label: "Builds", icon: Wrench },
     !isGuest ? { key: "ranks", label: "Ranks", icon: Trophy } : null,
+    (!isGuest && isAdmin) ? { key: "clips", label: "Clips", icon: Video } : null, // admin-only test
   ].filter(Boolean);
   return (
     <div style={{ display: "flex", position: "sticky", bottom: 0, background: T.darkCard, padding: "10px 0 max(10px, env(safe-area-inset-bottom))", borderTop: `1px solid ${T.charcoal}`, zIndex: 100, flexShrink: 0 }}>
@@ -40869,6 +41110,7 @@ function AdminHubScreen({ onBack, onSelect, openReportCount, openBugCount, pendi
     !guideOnly && { key: "polls",      label: "POLLS",      desc: "Community polls with per-question response breakdown.", icon: BarChart3, color: T.copper },
     !guideOnly && { key: "raffles",    label: "EVENT DRAWINGS", desc: "Expo raffles: public entry page, host draws, prize codes, CSV export.", icon: Gift, color: T.copper },
     !guideOnly && { key: "botdrafts",  label: "BOT DRAFTS", desc: "AI-drafted forum posts waiting for your edit + approval.", icon: FileText, badge: pendingBotDraftCount, color: T.copper },
+    !guideOnly && { key: "clips",      label: "CLIPS", desc: "Short-video feed test: topics, search terms, pull, weights.", icon: Video, color: T.copper },
     !guideOnly && { key: "interest",   label: "INTEREST LISTS", desc: "Product-launch signup pages: leads to the CRM, update threads, notify the list.", icon: Bell, color: T.copper },
     !guideOnly && { key: "analytics",  label: "ANALYTICS",  desc: "Active users, signups, posts, engagement.",        icon: TrendingUp,     color: T.green },
   ].filter(Boolean);
@@ -62782,6 +63024,7 @@ export default function Trailhead() {
     { key: "routes", label: "Maps", icon: Map },
     { key: "builds", label: "Builds", icon: Wrench },
     !isGuest ? { key: "ranks", label: "Ranks", icon: Trophy } : null,
+    (!isGuest && isAdmin) ? { key: "clips", label: "Clips", icon: Video } : null, // admin-only test
     (!isGuest && (isAdmin || isGravelGuide)) ? { key: "admin", label: isAdmin ? "Admin" : "Guide", icon: Shield } : null,
   ].filter(Boolean);
   const myFullName = (currentProfile && currentProfile.full_name) || "You";
@@ -63116,6 +63359,9 @@ export default function Trailhead() {
                   }}
                 />
             )}
+            {screen === "clips" && isAdmin && (
+              <ClipsScreen isAdmin={isAdmin} currentUserId={supabaseSession && supabaseSession.user && supabaseSession.user.id} onOpenPost={(postId) => { setScreen("feed"); setPendingPostNav(postId); }} onViewUser={openUserProfile} />
+            )}
             {screen === "ranks" && (isGuest
               ? <GuestGateScreen title="RANKS REQUIRE AN ACCOUNT" subtitle="Sign in to see the leaderboard and start earning points from your posts, routes and builds." onSignIn={goToLoginFromGuest} />
               : <RanksScreen myPoints={myTotalPoints} pointsBreakdown={friendlyPointsBreakdown} currentUserId={supabaseSession && supabaseSession.user && supabaseSession.user.id} currentProfile={currentProfile} onLoadLeaderboard={loadLeaderboard} onViewUser={openUserProfile} bounties={bounties} mySubmissions={myBountySubmissions} isGuest={isGuest} onGuestTap={() => setShowGuestPrompt(true)} onClaimBounty={claimBounty} onSaveBountyDraft={saveBountyDraft} onSubmitBountyRPC={submitBountySubmission} onWithdrawBounty={withdrawBountySubmission} onUploadBountyPhotos={uploadBountyPhotoFiles} earnings={bountyEarnings} onOpenDM={openDM} onLoadProfileById={loadProfileById} onSendDemoProposal={sendDemoProposalCard} onSendDmInvite={sendDmInvite} onRefreshGiftCard={refreshGiftCardBalance} onRequestPayout={requestBountyPayout} onLoadBountyHistory={loadBountyHistory} onLoadGiftCardCode={loadGiftCardCode} onClaimRouteReportBounty={claimRouteReportBounty} onOpenRouteReportEditor={openRouteReportBountyEditor} userBuilds={userBuilds} onOpenShareIntent={openShareIntent} pendingBountyId={pendingBountyId} onConsumePendingBountyId={() => setPendingBountyId(null)} onAddCampingSpot={addCampingSpot} />
@@ -63235,6 +63481,8 @@ export default function Trailhead() {
                     categoriesList={forumCategoriesList}
                     currentUserId={supabaseSession && supabaseSession.user && supabaseSession.user.id}
                   />
+                : adminSubScreen === "clips"
+                ? <ClipsAdminPanel onBack={() => setAdminSubScreen(null)} />
                 : adminSubScreen === "interest"
                 ? <InterestAdminScreen
                     onBack={() => setAdminSubScreen(null)}

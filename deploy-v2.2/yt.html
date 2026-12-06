@@ -21,7 +21,11 @@
   var v = (new URLSearchParams(location.search).get("v") || "").trim();
   if (/^[A-Za-z0-9_-]{6,20}$/.test(v)) {
     var f = document.createElement("iframe");
-    f.src = "https://www.youtube-nocookie.com/embed/" + v + "?playsinline=1&rel=0";
+    // Forward a whitelist of player params so the Clips feed can autoplay /
+    // mute / loop / hide controls through the shim.
+    var q = new URLSearchParams(location.search), extra = "";
+    ["autoplay","mute","controls","loop","playlist","start","modestbranding","enablejsapi","origin"].forEach(function (k) { if (q.has(k)) extra += "&" + k + "=" + encodeURIComponent(q.get(k)); });
+    f.src = "https://www.youtube-nocookie.com/embed/" + v + "?playsinline=1&rel=0" + extra;
     f.title = "YouTube video";
     f.allow = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
     f.allowFullscreen = true;
