@@ -4810,12 +4810,24 @@ function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser, onClose }
   const btn = { display: "flex", flexDirection: "column", alignItems: "center", gap: 3, background: "none", border: "none", cursor: "pointer", padding: 6 };
   const lbl = { fontFamily: sans, fontSize: 9, color: T.white, letterSpacing: 0.8, fontWeight: 700, textShadow: "0 1px 3px rgba(0,0,0,0.8)" };
 
-  // Full-window layer (TikTok-style): a fixed container so each slide can be
-  // exactly one viewport tall — percentage heights inside the app's flex
-  // scroll area don't resolve, which rendered the feed as a stacked list.
+  // Fills the app's content area (between TopBar and BottomNav) so the
+  // chrome stays like every other screen. The parent scroll div has no
+  // definite height for percentages to resolve against, so we measure it
+  // and pin our height in px (re-measured on resize / rotation).
+  const shellRef = useRef(null);
+  const [shellH, setShellH] = useState(0);
+  useEffect(() => {
+    const el = shellRef.current; const parent = el && el.parentElement;
+    if (!parent) return;
+    const measure = () => { const h = parent.clientHeight; if (h && h !== shellH) setShellH(h); };
+    measure();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    if (ro) ro.observe(parent);
+    window.addEventListener("resize", measure);
+    return () => { if (ro) ro.disconnect(); window.removeEventListener("resize", measure); };
+  }, []);
   const shell = (inner) => (
-    <div data-no-ptr style={{ position: "fixed", inset: 0, zIndex: 150, background: "#000", display: "flex", flexDirection: "column" }}>
-      <button onClick={onClose} style={{ position: "absolute", top: "calc(env(safe-area-inset-top, 0px) + 10px)", left: 12, zIndex: 5, display: "flex", alignItems: "center", gap: 6, padding: "7px 11px", borderRadius: 16, background: "rgba(0,0,0,0.55)", border: "1px solid rgba(255,255,255,0.15)", color: T.white, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 1, cursor: "pointer" }}><ChevronLeft size={14} /> CLIPS</button>
+    <div ref={shellRef} data-no-ptr style={{ height: shellH ? `${shellH}px` : "100%", minHeight: 0, background: "#000", display: "flex", flexDirection: "column", overflow: "hidden" }}>
       {inner}
     </div>
   );
@@ -4833,7 +4845,7 @@ function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser, onClose }
         const isActive = i === active;
         const near = Math.abs(i - active) <= 1;
         return (
-          <div key={c.id} data-idx={i} ref={el => { slideRefs.current[i] = el; }} style={{ height: "100dvh", minHeight: "100vh", scrollSnapAlign: "start", scrollSnapStop: "always", position: "relative", background: "#000", overflow: "hidden" }}>
+          <div key={c.id} data-idx={i} ref={el => { slideRefs.current[i] = el; }} style={{ height: shellH ? `${shellH}px` : "100%", scrollSnapAlign: "start", scrollSnapStop: "always", position: "relative", background: "#000", overflow: "hidden" }}>
             {near ? (
               c.source === "trailhub" && c.media_url ? (
                 <video src={c.media_url} poster={c.thumb_url || undefined} playsInline loop muted={muted} autoPlay={isActive} ref={el => { if (el) { if (isActive) { el.play().catch(() => {}); } else { el.pause(); } } }} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
@@ -4844,9 +4856,9 @@ function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser, onClose }
               )
             ) : (c.thumb_url ? <img src={c.thumb_url} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", opacity: 0.4 }} /> : null)}
             {isActive && muted && i === 0 && (
-              <button onClick={toggleMute} style={{ position: "absolute", top: "calc(env(safe-area-inset-top, 0px) + 70px)", left: 12, display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", borderRadius: 14, background: "rgba(0,0,0,0.6)", border: "none", color: T.white, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>TAP FOR SOUND</button>
+              <button onClick={toggleMute} style={{ position: "absolute", top: 14, left: 12, display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", borderRadius: 14, background: "rgba(0,0,0,0.6)", border: "none", color: T.white, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>TAP FOR SOUND</button>
             )}
-            <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "40px 72px calc(env(safe-area-inset-bottom, 0px) + 22px) 14px", background: "linear-gradient(transparent, rgba(0,0,0,0.75))", pointerEvents: "none" }}>
+            <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "40px 72px 16px 14px", background: "linear-gradient(transparent, rgba(0,0,0,0.75))", pointerEvents: "none" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6, pointerEvents: "auto" }}>
                 <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 800, letterSpacing: 1, padding: "2px 6px", borderRadius: 4, background: c.source === "trailhub" ? T.red : "rgba(255,255,255,0.18)", color: T.white }}>{c.source === "trailhub" ? "TRAILHUB" : c.topic_key === "lone_peak" ? "LONE PEAK" : "YOUTUBE"}</span>
                 {c.topic_label && <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 700, letterSpacing: 0.8, color: T.copper }}>{c.topic_label.toUpperCase()}</span>}
@@ -4855,7 +4867,7 @@ function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser, onClose }
               <div onClick={() => openSource(c)} style={{ fontFamily: sans, fontSize: 13, color: T.white, fontWeight: 700, lineHeight: 1.3, textShadow: "0 1px 3px rgba(0,0,0,0.8)", pointerEvents: "auto", cursor: "pointer" }}>{c.title || (c.source === "trailhub" ? "Member clip" : "Short")}</div>
               <div style={{ fontFamily: serif, fontSize: 12, color: "rgba(255,255,255,0.85)", marginTop: 3, textShadow: "0 1px 3px rgba(0,0,0,0.8)" }}>{c.channel || ""}</div>
             </div>
-            <div style={{ position: "absolute", right: 6, bottom: "calc(env(safe-area-inset-bottom, 0px) + 28px)", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
+            <div style={{ position: "absolute", right: 6, bottom: 20, display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
               <button onClick={() => like(c)} style={btn}><Heart size={24} color={c.liked ? T.red : T.white} fill={c.liked ? T.red : "none"} strokeWidth={1.8} /><span style={lbl}>{c.likes || 0}</span></button>
               <button onClick={toggleMute} style={btn}>{muted ? <VolumeX size={22} color={T.white} /> : <Volume2 size={22} color={T.white} />}<span style={lbl}>{muted ? "MUTED" : "SOUND"}</span></button>
               <button onClick={() => openSource(c)} style={btn}><ExternalLink size={22} color={T.white} /><span style={lbl}>{c.source === "trailhub" ? "POST" : "OPEN"}</span></button>
