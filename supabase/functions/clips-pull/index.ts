@@ -65,21 +65,44 @@ async function pullChannel(topic: any, log: string[]) {
     await sb(`clip_topics?key=eq.${encodeURIComponent(topic.key)}`, { method: "PATCH", body: JSON.stringify({ channel_id: channelId }) });
   }
   if (!channelId) return { added: 0, seen: 0, quota: false };
-  const sp = new URLSearchParams({ part: "snippet", type: "video", channelId, videoDuration: "short", order: "date", maxResults: "50", key: YT_KEY });
-  const sr = await fetch(`https://www.googleapis.com/youtube/v3/search?${sp}`);
-  if (!sr.ok) { log.push(`channel search ${sr.status}`); return { added: 0, seen: 0, quota: sr.status === 403 }; }
-  const ids: string[] = ((await sr.json()).items || []).map((i: any) => i.id && i.id.videoId).filter(Boolean);
+  // A channel's Shorts live in the auto playlist "UUSH" + channelId[2:]
+  // (every item is a Short, so no HEAD check needed). 1 quota unit per page.
+  // Falls back to search.list if the playlist is empty / unavailable.
+  let ids: string[] = [];
+  let fromPlaylist = false;
+  try {
+    const pl = "UUSH" + channelId.slice(2);
+    let pageToken = "";
+    for (let page = 0; page < 6; page++) {
+      const pp = new URLSearchParams({ part: "contentDetails", playlistId: pl, maxResults: "50", key: YT_KEY });
+      if (pageToken) pp.set("pageToken", pageToken);
+      const pr = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?${pp}`);
+      if (!pr.ok) { log.push(`shorts playlist ${pr.status}`); break; }
+      const pd = await pr.json();
+      ids.push(...((pd.items || []).map((i: any) => i.contentDetails && i.contentDetails.videoId).filter(Boolean)));
+      fromPlaylist = true;
+      pageToken = pd.nextPageToken || "";
+      if (!pageToken) break;
+    }
+  } catch (e) { log.push(`shorts playlist error ${(e as Error).message}`); }
+  if (!ids.length) {
+    const sp = new URLSearchParams({ part: "snippet", type: "video", channelId, videoDuration: "short", order: "date", maxResults: "50", key: YT_KEY });
+    const sr = await fetch(`https://www.googleapis.com/youtube/v3/search?${sp}`);
+    if (!sr.ok) { log.push(`channel search ${sr.status}`); return { added: 0, seen: 0, quota: sr.status === 403 }; }
+    ids = ((await sr.json()).items || []).map((i: any) => i.id && i.id.videoId).filter(Boolean);
+  }
   if (!ids.length) return { added: 0, seen: 0, quota: false };
   const existing = await sb(`clips?source=eq.youtube&source_id=in.(${ids.map(encodeURIComponent).join(",")})&select=source_id`);
   const have = new Set((existing || []).map((r: any) => r.source_id));
   const fresh = ids.filter(id => !have.has(id));
   let added = 0;
-  if (fresh.length) {
-    const vr = await fetch(`https://www.googleapis.com/youtube/v3/videos?${new URLSearchParams({ part: "snippet,contentDetails,status", id: fresh.join(","), key: YT_KEY })}`);
+  for (let off = 0; off < fresh.length; off += 50) {
+    const chunk = fresh.slice(off, off + 50);
+    const vr = await fetch(`https://www.googleapis.com/youtube/v3/videos?${new URLSearchParams({ part: "snippet,contentDetails,status", id: chunk.join(","), key: YT_KEY })}`);
     if (vr.ok) for (const v of ((await vr.json()).items || [])) {
       const dur = isoToSeconds(v.contentDetails?.duration);
-      if (dur <= 0 || dur > 180 || v.status?.embeddable === false || v.status?.privacyStatus !== "public") continue; // Shorts run up to 3 min; the /shorts HEAD check below is the real gate
-      if (!(await isShort(v.id))) continue;
+      if (dur <= 0 || dur > 180 || v.status?.embeddable === false || v.status?.privacyStatus !== "public") continue; // Shorts run up to 3 min
+      if (!fromPlaylist && !(await isShort(v.id))) continue;
       const thumbs = v.snippet?.thumbnails || {};
       try {
         await sb("clips", { method: "POST", headers: { Prefer: "resolution=ignore-duplicates" }, body: JSON.stringify({
