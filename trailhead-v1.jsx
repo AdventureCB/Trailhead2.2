@@ -4839,7 +4839,7 @@ function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser }) {
             )}
             <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "40px 72px 18px 14px", background: "linear-gradient(transparent, rgba(0,0,0,0.75))", pointerEvents: "none" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6, pointerEvents: "auto" }}>
-                <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 800, letterSpacing: 1, padding: "2px 6px", borderRadius: 4, background: c.source === "trailhub" ? T.red : "rgba(255,255,255,0.18)", color: T.white }}>{c.source === "trailhub" ? "TRAILHUB" : "YOUTUBE"}</span>
+                <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 800, letterSpacing: 1, padding: "2px 6px", borderRadius: 4, background: c.source === "trailhub" ? T.red : "rgba(255,255,255,0.18)", color: T.white }}>{c.source === "trailhub" ? "TRAILHUB" : c.topic_key === "lone_peak" ? "LONE PEAK" : "YOUTUBE"}</span>
                 {c.topic_label && <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 700, letterSpacing: 0.8, color: T.copper }}>{c.topic_label.toUpperCase()}</span>}
                 {isAdmin && c.explore && <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 700, letterSpacing: 0.8, color: T.green }}>EXPLORE</span>}
               </div>
@@ -4897,7 +4897,10 @@ function ClipsAdminPanel({ onBack }) {
     setBusy(r.key);
     const terms = d.terms.split("\n").map(x => x.trim()).filter(Boolean);
     const blocked = d.blocked.split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
-    const { error } = await supabase.from("clip_topics").update({ terms, blocked_words: blocked, updated_at: new Date().toISOString() }).eq("key", r.key);
+    const patch = { terms, blocked_words: blocked, updated_at: new Date().toISOString() };
+    if (d.channel !== undefined) { patch.channel_handle = d.channel.trim() || null; patch.channel_id = null; } // re-resolve on next pull
+    if (d.cadence !== undefined) patch.cadence = Math.max(3, Math.min(50, parseInt(d.cadence, 10) || 7));
+    const { error } = await supabase.from("clip_topics").update(patch).eq("key", r.key);
     setBusy("");
     setMsg(error ? error.message : `Saved ${r.label}.`);
     load();
@@ -4934,10 +4937,22 @@ function ClipsAdminPanel({ onBack }) {
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontFamily: sans, fontSize: 10, color: T.tertiary, marginBottom: 8 }}>
                 <span>clips <b style={{ color: T.white }}>{r.clips_total}</b></span><span>rejected <b style={{ color: T.white }}>{r.clips_rejected}</b></span><span>views 14d <b style={{ color: T.white }}>{r.views_14d}</b></span><span>likes <b style={{ color: T.white }}>{r.likes_14d}</b></span><span>avg watch <b style={{ color: T.white }}>{r.avg_watch_pct != null ? r.avg_watch_pct + "%" : "—"}</b></span><span>next pull <b style={{ color: T.white }}>{r.pull_budget}</b> searches</span>
               </div>
-              <label style={lbl}>SEARCH TERMS (ONE PER LINE, ROTATED)</label>
-              <textarea value={d.terms} onChange={e => setDrafts(prev => ({ ...prev, [r.key]: { ...d, terms: e.target.value } }))} rows={3} style={{ ...inputStyle, marginBottom: 6, resize: "vertical" }} />
-              <label style={lbl}>BLOCKED TITLE WORDS (COMMA-SEPARATED)</label>
-              <input value={d.blocked} onChange={e => setDrafts(prev => ({ ...prev, [r.key]: { ...d, blocked: e.target.value } }))} placeholder="e.g. giveaway, crypto" style={{ ...inputStyle, marginBottom: 8 }} />
+              {(r.channel_handle || r.channel_id || r.cadence) ? (
+                <>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <div style={{ flex: 2 }}><label style={lbl}>YOUTUBE CHANNEL (@HANDLE)</label><input value={d.channel ?? (r.channel_handle || "")} onChange={e => setDrafts(prev => ({ ...prev, [r.key]: { ...d, channel: e.target.value } }))} placeholder="@lonepeakoverland" style={{ ...inputStyle, marginBottom: 6 }} /></div>
+                    <div style={{ flex: 1 }}><label style={lbl}>ONE EVERY N CLIPS</label><input type="number" min={3} max={50} value={d.cadence ?? (r.cadence || 7)} onChange={e => setDrafts(prev => ({ ...prev, [r.key]: { ...d, cadence: e.target.value } }))} style={{ ...inputStyle, marginBottom: 6 }} /></div>
+                  </div>
+                  <div style={{ fontFamily: serif, fontSize: 10, color: T.tertiary, marginBottom: 8 }}>Channel topic: pulls this channel's Shorts and places one every N slots in the feed, regardless of engagement{r.channel_id ? "" : " — channel id resolves on the next pull"}.</div>
+                </>
+              ) : (
+                <>
+                  <label style={lbl}>SEARCH TERMS (ONE PER LINE, ROTATED)</label>
+                  <textarea value={d.terms} onChange={e => setDrafts(prev => ({ ...prev, [r.key]: { ...d, terms: e.target.value } }))} rows={3} style={{ ...inputStyle, marginBottom: 6, resize: "vertical" }} />
+                  <label style={lbl}>BLOCKED TITLE WORDS (COMMA-SEPARATED)</label>
+                  <input value={d.blocked} onChange={e => setDrafts(prev => ({ ...prev, [r.key]: { ...d, blocked: e.target.value } }))} placeholder="e.g. giveaway, crypto" style={{ ...inputStyle, marginBottom: 8 }} />
+                </>
+              )}
               <button onClick={() => saveTopic(r)} disabled={busy === r.key} style={{ padding: "8px 12px", borderRadius: 6, background: T.copper, border: "none", color: T.darkBg, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>{busy === r.key ? "…" : "SAVE"}</button>
             </div>
           );

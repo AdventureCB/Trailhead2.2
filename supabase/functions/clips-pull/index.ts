@@ -45,6 +45,48 @@ async function isShort(id: string): Promise<boolean> {
   } catch { return true; } // network hiccup → don't drop it
 }
 
+// Channel topics (e.g. Lone Peak Overland): resolve @handle → channelId once,
+// then list that channel's recent Shorts. No keyword filter, no blocked words.
+async function pullChannel(topic: any, log: string[]) {
+  let channelId: string | null = topic.channel_id || null;
+  if (!channelId && topic.channel_handle) {
+    const h = String(topic.channel_handle).replace(/^@/, "");
+    const cr = await fetch(`https://www.googleapis.com/youtube/v3/channels?part=id&forHandle=${encodeURIComponent(h)}&key=${YT_KEY}`);
+    if (cr.ok) { const cd = await cr.json(); channelId = cd.items && cd.items[0] && cd.items[0].id; }
+    if (!channelId) { log.push(`channel @${h} not found`); return { added: 0, seen: 0, quota: false }; }
+    await sb(`clip_topics?key=eq.${encodeURIComponent(topic.key)}`, { method: "PATCH", body: JSON.stringify({ channel_id: channelId }) });
+  }
+  if (!channelId) return { added: 0, seen: 0, quota: false };
+  const sp = new URLSearchParams({ part: "snippet", type: "video", channelId, videoDuration: "short", order: "date", maxResults: "50", key: YT_KEY });
+  const sr = await fetch(`https://www.googleapis.com/youtube/v3/search?${sp}`);
+  if (!sr.ok) { log.push(`channel search ${sr.status}`); return { added: 0, seen: 0, quota: sr.status === 403 }; }
+  const ids: string[] = ((await sr.json()).items || []).map((i: any) => i.id && i.id.videoId).filter(Boolean);
+  if (!ids.length) return { added: 0, seen: 0, quota: false };
+  const existing = await sb(`clips?source=eq.youtube&source_id=in.(${ids.map(encodeURIComponent).join(",")})&select=source_id`);
+  const have = new Set((existing || []).map((r: any) => r.source_id));
+  const fresh = ids.filter(id => !have.has(id));
+  let added = 0;
+  if (fresh.length) {
+    const vr = await fetch(`https://www.googleapis.com/youtube/v3/videos?${new URLSearchParams({ part: "snippet,contentDetails,status", id: fresh.join(","), key: YT_KEY })}`);
+    if (vr.ok) for (const v of ((await vr.json()).items || [])) {
+      const dur = isoToSeconds(v.contentDetails?.duration);
+      if (dur <= 0 || dur > 61 || v.status?.embeddable === false || v.status?.privacyStatus !== "public") continue;
+      if (!(await isShort(v.id))) continue;
+      const thumbs = v.snippet?.thumbnails || {};
+      try {
+        await sb("clips", { method: "POST", headers: { Prefer: "resolution=ignore-duplicates" }, body: JSON.stringify({
+          source: "youtube", source_id: v.id, title: String(v.snippet?.title || "").slice(0, 160), channel: String(v.snippet?.channelTitle || "").slice(0, 120),
+          channel_url: `https://www.youtube.com/channel/${channelId}`, thumb_url: (thumbs.maxres || thumbs.standard || thumbs.high || thumbs.medium || {}).url || null,
+          duration_s: dur, topic_key: topic.key, term: `channel:${channelId}`, published_at: v.snippet?.publishedAt || null,
+        }) });
+        added++;
+      } catch (e) { log.push(`insert ${v.id}: ${(e as Error).message}`); }
+    }
+  }
+  await sb(`clip_topics?key=eq.${encodeURIComponent(topic.key)}`, { method: "PATCH", body: JSON.stringify({ last_pulled_at: new Date().toISOString() }) });
+  return { added, seen: ids.length, quota: false };
+}
+
 async function pullTopic(topic: any, searches: number, log: string[]) {
   const terms: string[] = Array.isArray(topic.terms) && topic.terms.length ? topic.terms : [topic.label];
   const blocked: string[] = (Array.isArray(topic.blocked_words) ? topic.blocked_words : []).map((w: string) => w.toLowerCase());
@@ -123,8 +165,9 @@ Deno.serve(async (req) => {
   const out: Record<string, any> = {};
   let totalAdded = 0;
   for (const t of (topics || [])) {
-    const n = Math.max(1, Math.round(Math.max(1, Number(t.pull_budget) || 1) * scale));
-    const r = await pullTopic(t, n, log);
+    const isChannel = !!(t.channel_id || t.channel_handle);
+    const n = isChannel ? 1 : Math.max(1, Math.round(Math.max(1, Number(t.pull_budget) || 1) * scale));
+    const r = isChannel ? await pullChannel(t, log) : await pullTopic(t, n, log);
     out[t.key] = { searches: n, found: r.seen, added: r.added };
     totalAdded += r.added;
     if (r.quota) { log.push("quota exhausted — stopping"); break; }
