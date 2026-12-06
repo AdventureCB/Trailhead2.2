@@ -78,7 +78,7 @@ async function pullChannel(topic: any, log: string[]) {
     const vr = await fetch(`https://www.googleapis.com/youtube/v3/videos?${new URLSearchParams({ part: "snippet,contentDetails,status", id: fresh.join(","), key: YT_KEY })}`);
     if (vr.ok) for (const v of ((await vr.json()).items || [])) {
       const dur = isoToSeconds(v.contentDetails?.duration);
-      if (dur <= 0 || dur > 61 || v.status?.embeddable === false || v.status?.privacyStatus !== "public") continue;
+      if (dur <= 0 || dur > 180 || v.status?.embeddable === false || v.status?.privacyStatus !== "public") continue; // Shorts run up to 3 min; the /shorts HEAD check below is the real gate
       if (!(await isShort(v.id))) continue;
       const thumbs = v.snippet?.thumbnails || {};
       try {
@@ -123,7 +123,7 @@ async function pullTopic(topic: any, searches: number, log: string[]) {
       const dur = isoToSeconds(v.contentDetails?.duration);
       const title = String(v.snippet?.title || "");
       const low = title.toLowerCase();
-      if (dur <= 0 || dur > 61) continue;
+      if (dur <= 0 || dur > 120) continue; // search pulls: ≤2 min (HEAD check confirms Shorts format)
       if (v.status?.embeddable === false || v.status?.privacyStatus !== "public") continue;
       if (v.status?.madeForKids) continue;
       if (blocked.some(w => w && low.includes(w))) continue;

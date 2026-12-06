@@ -4727,7 +4727,7 @@ const cardStyle = {
    is reported with clip_event so the nightly recompute can shift topic
    weights toward what people actually watch. */
 const CLIPS_SESSION = { id: null, muted: true };
-function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser }) {
+function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser, onClose }) {
   const [clips, setClips] = useState(null);
   const [active, setActive] = useState(0);
   const [muted, setMuted] = useState(CLIPS_SESSION.muted);
@@ -4810,21 +4810,30 @@ function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser }) {
   const btn = { display: "flex", flexDirection: "column", alignItems: "center", gap: 3, background: "none", border: "none", cursor: "pointer", padding: 6 };
   const lbl = { fontFamily: sans, fontSize: 9, color: T.white, letterSpacing: 0.8, fontWeight: 700, textShadow: "0 1px 3px rgba(0,0,0,0.8)" };
 
-  if (clips === null) return <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: sans, fontSize: 11, color: T.tertiary }}>LOADING CLIPS…</div>;
-  if (clips.length === 0) return (
+  // Full-window layer (TikTok-style): a fixed container so each slide can be
+  // exactly one viewport tall — percentage heights inside the app's flex
+  // scroll area don't resolve, which rendered the feed as a stacked list.
+  const shell = (inner) => (
+    <div data-no-ptr style={{ position: "fixed", inset: 0, zIndex: 150, background: "#000", display: "flex", flexDirection: "column" }}>
+      <button onClick={onClose} style={{ position: "absolute", top: "calc(env(safe-area-inset-top, 0px) + 10px)", left: 12, zIndex: 5, display: "flex", alignItems: "center", gap: 6, padding: "7px 11px", borderRadius: 16, background: "rgba(0,0,0,0.55)", border: "1px solid rgba(255,255,255,0.15)", color: T.white, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 1, cursor: "pointer" }}><ChevronLeft size={14} /> CLIPS</button>
+      {inner}
+    </div>
+  );
+  if (clips === null) return shell(<div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: sans, fontSize: 11, color: T.tertiary }}>LOADING CLIPS…</div>);
+  if (clips.length === 0) return shell(
     <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, textAlign: "center" }}>
       <Video size={28} color={T.copper} />
       <div style={{ fontFamily: sans, fontSize: 13, color: T.white, fontWeight: 700, marginTop: 10 }}>No clips yet</div>
       <div style={{ fontFamily: serif, fontSize: 12, color: T.tertiary, marginTop: 6, lineHeight: 1.5 }}>{error || "Run a pull from Admin → Clips, or post a video to the feed."}</div>
     </div>
   );
-  return (
-    <div ref={containerRef} data-no-ptr style={{ flex: 1, minHeight: 0, overflowY: "auto", scrollSnapType: "y mandatory", background: "#000", WebkitOverflowScrolling: "touch" }}>
+  return shell(
+    <div ref={containerRef} style={{ flex: 1, minHeight: 0, overflowY: "auto", scrollSnapType: "y mandatory", background: "#000", WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
       {clips.map((c, i) => {
         const isActive = i === active;
         const near = Math.abs(i - active) <= 1;
         return (
-          <div key={c.id} data-idx={i} ref={el => { slideRefs.current[i] = el; }} style={{ height: "100%", scrollSnapAlign: "start", scrollSnapStop: "always", position: "relative", background: "#000", overflow: "hidden" }}>
+          <div key={c.id} data-idx={i} ref={el => { slideRefs.current[i] = el; }} style={{ height: "100dvh", minHeight: "100vh", scrollSnapAlign: "start", scrollSnapStop: "always", position: "relative", background: "#000", overflow: "hidden" }}>
             {near ? (
               c.source === "trailhub" && c.media_url ? (
                 <video src={c.media_url} poster={c.thumb_url || undefined} playsInline loop muted={muted} autoPlay={isActive} ref={el => { if (el) { if (isActive) { el.play().catch(() => {}); } else { el.pause(); } } }} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
@@ -4837,7 +4846,7 @@ function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser }) {
             {isActive && muted && i === 0 && (
               <button onClick={toggleMute} style={{ position: "absolute", top: "calc(env(safe-area-inset-top, 0px) + 70px)", left: 12, display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", borderRadius: 14, background: "rgba(0,0,0,0.6)", border: "none", color: T.white, fontFamily: sans, fontSize: 10, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer" }}>TAP FOR SOUND</button>
             )}
-            <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "40px 72px 18px 14px", background: "linear-gradient(transparent, rgba(0,0,0,0.75))", pointerEvents: "none" }}>
+            <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "40px 72px calc(env(safe-area-inset-bottom, 0px) + 22px) 14px", background: "linear-gradient(transparent, rgba(0,0,0,0.75))", pointerEvents: "none" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6, pointerEvents: "auto" }}>
                 <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 800, letterSpacing: 1, padding: "2px 6px", borderRadius: 4, background: c.source === "trailhub" ? T.red : "rgba(255,255,255,0.18)", color: T.white }}>{c.source === "trailhub" ? "TRAILHUB" : c.topic_key === "lone_peak" ? "LONE PEAK" : "YOUTUBE"}</span>
                 {c.topic_label && <span style={{ fontFamily: sans, fontSize: 8, fontWeight: 700, letterSpacing: 0.8, color: T.copper }}>{c.topic_label.toUpperCase()}</span>}
@@ -4846,7 +4855,7 @@ function ClipsScreen({ isAdmin, currentUserId, onOpenPost, onViewUser }) {
               <div onClick={() => openSource(c)} style={{ fontFamily: sans, fontSize: 13, color: T.white, fontWeight: 700, lineHeight: 1.3, textShadow: "0 1px 3px rgba(0,0,0,0.8)", pointerEvents: "auto", cursor: "pointer" }}>{c.title || (c.source === "trailhub" ? "Member clip" : "Short")}</div>
               <div style={{ fontFamily: serif, fontSize: 12, color: "rgba(255,255,255,0.85)", marginTop: 3, textShadow: "0 1px 3px rgba(0,0,0,0.8)" }}>{c.channel || ""}</div>
             </div>
-            <div style={{ position: "absolute", right: 6, bottom: 24, display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
+            <div style={{ position: "absolute", right: 6, bottom: "calc(env(safe-area-inset-bottom, 0px) + 28px)", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
               <button onClick={() => like(c)} style={btn}><Heart size={24} color={c.liked ? T.red : T.white} fill={c.liked ? T.red : "none"} strokeWidth={1.8} /><span style={lbl}>{c.likes || 0}</span></button>
               <button onClick={toggleMute} style={btn}>{muted ? <VolumeX size={22} color={T.white} /> : <Volume2 size={22} color={T.white} />}<span style={lbl}>{muted ? "MUTED" : "SOUND"}</span></button>
               <button onClick={() => openSource(c)} style={btn}><ExternalLink size={22} color={T.white} /><span style={lbl}>{c.source === "trailhub" ? "POST" : "OPEN"}</span></button>
@@ -63385,7 +63394,7 @@ export default function Trailhead() {
                 />
             )}
             {screen === "clips" && isAdmin && (
-              <ClipsScreen isAdmin={isAdmin} currentUserId={supabaseSession && supabaseSession.user && supabaseSession.user.id} onOpenPost={(postId) => { setScreen("feed"); setPendingPostNav(postId); }} onViewUser={openUserProfile} />
+              <ClipsScreen isAdmin={isAdmin} currentUserId={supabaseSession && supabaseSession.user && supabaseSession.user.id} onOpenPost={(postId) => { setScreen("feed"); setPendingPostNav(postId); }} onViewUser={openUserProfile} onClose={() => setScreen("feed")} />
             )}
             {screen === "ranks" && (isGuest
               ? <GuestGateScreen title="RANKS REQUIRE AN ACCOUNT" subtitle="Sign in to see the leaderboard and start earning points from your posts, routes and builds." onSignIn={goToLoginFromGuest} />
