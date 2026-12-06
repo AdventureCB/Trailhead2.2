@@ -4878,11 +4878,21 @@ function ClipsAdminPanel({ onBack }) {
   useEffect(() => { load(); }, []);
   const pull = async () => {
     setBusy("pull"); setMsg("");
-    const { data, error } = await supabase.functions.invoke("clips-pull", { body: { max_searches: 30 } });
+    // The function stops itself after ~100 s and reports partial=true; keep
+    // calling until every topic has been pulled (max 5 rounds).
+    let total = 0, rounds = 0, lastLog = "";
+    while (rounds < 5) {
+      rounds++;
+      setMsg(`Pulling… round ${rounds}${total ? ` · ${total} so far` : ""}`);
+      const { data, error } = await supabase.functions.invoke("clips-pull", { body: { max_searches: 30 } });
+      if (error) { setBusy(""); setMsg(error.message || "Pull failed"); return; }
+      if (data && data.error) { setBusy(""); setMsg(data.error); return; }
+      total += Number(data && data.added) || 0;
+      lastLog = data && data.log && data.log.length ? data.log.find(l => /not found|quota|error/i.test(l)) || "" : "";
+      if (!(data && data.partial)) break;
+    }
     setBusy("");
-    if (error) { setMsg(error.message || "Pull failed"); return; }
-    if (data && data.error) { setMsg(data.error); return; }
-    setMsg(`Pulled ${data && data.added != null ? data.added : "?"} new clips.` + (data && data.log && data.log.length ? ` ${data.log[0]}` : ""));
+    setMsg(`Pulled ${total} new clips.${lastLog ? " " + lastLog : ""}`);
     load();
   };
   const recompute = async () => {

@@ -53,7 +53,15 @@ async function pullChannel(topic: any, log: string[]) {
     const h = String(topic.channel_handle).replace(/^@/, "");
     const cr = await fetch(`https://www.googleapis.com/youtube/v3/channels?part=id&forHandle=${encodeURIComponent(h)}&key=${YT_KEY}`);
     if (cr.ok) { const cd = await cr.json(); channelId = cd.items && cd.items[0] && cd.items[0].id; }
-    if (!channelId) { log.push(`channel @${h} not found`); return { added: 0, seen: 0, quota: false }; }
+    if (!channelId) {
+      const ur = await fetch(`https://www.googleapis.com/youtube/v3/channels?part=id&forUsername=${encodeURIComponent(h)}&key=${YT_KEY}`);
+      if (ur.ok) { const ud = await ur.json(); channelId = ud.items && ud.items[0] && ud.items[0].id; }
+    }
+    if (!channelId) {
+      const qr = await fetch(`https://www.googleapis.com/youtube/v3/search?${new URLSearchParams({ part: "snippet", type: "channel", q: h.replace(/[-_]/g, " "), maxResults: "3", key: YT_KEY })}`);
+      if (qr.ok) { const qd = await qr.json(); const hit = (qd.items || [])[0]; if (hit) { channelId = hit.id && hit.id.channelId; log.push(`channel @${h} resolved by search → ${hit.snippet && hit.snippet.title}`); } }
+    }
+    if (!channelId) { log.push(`channel @${h} not found`); await sb(`clip_topics?key=eq.${encodeURIComponent(topic.key)}`, { method: "PATCH", body: JSON.stringify({ last_pulled_at: new Date().toISOString() }) }); return { added: 0, seen: 0, quota: false }; }
     await sb(`clip_topics?key=eq.${encodeURIComponent(topic.key)}`, { method: "PATCH", body: JSON.stringify({ channel_id: channelId }) });
   }
   if (!channelId) return { added: 0, seen: 0, quota: false };
@@ -159,12 +167,19 @@ Deno.serve(async (req) => {
   let body: any = {}; try { body = await req.json(); } catch {}
   const cap = Math.max(1, Math.min(60, parseInt(body.max_searches, 10) || 30));
   const log: string[] = [];
-  const topics = await sb(`clip_topics?enabled=eq.true&select=*&order=sort_order.asc`);
+  // Edge functions have a wall-clock limit; the Shorts HEAD checks make a full
+  // run long. Process the least-recently-pulled topics first and stop after
+  // ~100 s, reporting partial=true so the caller (admin button / cron twice
+  // nightly) comes back for the rest.
+  const started = Date.now();
+  const topics = await sb(`clip_topics?enabled=eq.true&select=*&order=last_pulled_at.asc.nullsfirst,sort_order.asc`);
   const totalBudget = (topics || []).reduce((a: number, t: any) => a + Math.max(1, Number(t.pull_budget) || 1), 0) || 1;
   const scale = Math.min(1, cap / totalBudget);
   const out: Record<string, any> = {};
   let totalAdded = 0;
+  let partial = false;
   for (const t of (topics || [])) {
+    if (Date.now() - started > 100000) { partial = true; log.push("time budget reached — remaining topics next run"); break; }
     const isChannel = !!(t.channel_id || t.channel_handle);
     const n = isChannel ? 1 : Math.max(1, Math.round(Math.max(1, Number(t.pull_budget) || 1) * scale));
     const r = isChannel ? await pullChannel(t, log) : await pullTopic(t, n, log);
@@ -172,5 +187,5 @@ Deno.serve(async (req) => {
     totalAdded += r.added;
     if (r.quota) { log.push("quota exhausted — stopping"); break; }
   }
-  return json({ ok: true, added: totalAdded, topics: out, log: log.slice(0, 30) });
+  return json({ ok: true, added: totalAdded, partial, topics: out, log: log.slice(0, 30) });
 });
