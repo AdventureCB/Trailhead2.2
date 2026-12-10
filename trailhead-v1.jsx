@@ -8575,6 +8575,10 @@ function assembleSectionsHtml(sections) {
       parts.push(`<p><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.label || s.url)}</a></p>`);
       return;
     }
+    if (s.type === "submission") { // photo contest → prompt only (entries + voting are interactive-only)
+      if (s.prompt) parts.push(`<p><strong>Photo contest: ${String(s.prompt).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</strong></p>`);
+      return;
+    }
     if (s.type === "poll") { // admin poll → question + static option list (votes are interactive-only)
       const esc = (v) => String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       const opts = Array.isArray(s.options) ? s.options.filter(o => o && o.label) : [];
@@ -8695,6 +8699,181 @@ function ForumUrlSectionEditor({ label, url, onChange, onRemove, onMoveUp, onMov
 // Members-only reading window choices (hours). Module scope: used by ForumScreen
 // AND the module-level BotDraftsAdminScreen (inside-component consts aren't reachable there).
 const MEMBERS_ONLY_CHOICES = [[0, "Off — public"], [24, "24 hours"], [72, "3 days"], [168, "1 week"], [336, "2 weeks"], [720, "30 days"]];
+// Admin-only photo-contest section: { type: "submission", submissionKey,
+// prompt, maxPerUser, closesAt }. Members upload a photo + caption; admin
+// approves / rejects inline on the thread and turns the approved set into an
+// image poll (admin_forum_submissions_to_poll appends a {type:"poll"} section
+// whose options carry imageUrl / handle / submissionId).
+const newSubmissionKey = () => "sub_" + Math.random().toString(36).slice(2, 10);
+function ForumSubmissionSectionEditor({ prompt, maxPerUser, closeHours, closesAt, onChange, onRemove, onMoveUp, onMoveDown }) {
+  const field = { width: "100%", boxSizing: "border-box", padding: "10px 12px", borderRadius: 8, background: T.darkBg, border: `1px solid ${T.charcoal}`, color: T.white, fontFamily: serif, fontSize: 14, outline: "none" };
+  const keepLabel = closesAt ? `Keep current (closes ${new Date(closesAt).toLocaleDateString("en-US", { month: "short", day: "numeric" })})` : null;
+  return (
+    <div style={{ marginBottom: 14, padding: 12, borderRadius: 10, background: T.darkCard, border: `1px solid ${T.copper}50` }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+        <span style={{ fontFamily: sans, fontSize: 10, color: T.copper, letterSpacing: 1.2, fontWeight: 700 }}>PHOTO CONTEST · ADMIN</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          <button onClick={onMoveUp} disabled={!onMoveUp} style={{ display: "flex", padding: "4px 6px", borderRadius: 6, background: "none", border: `1px solid ${T.tertiary}30`, cursor: onMoveUp ? "pointer" : "default", opacity: onMoveUp ? 1 : 0.35 }}><ArrowUp size={12} color={T.tertiary} /></button>
+          <button onClick={onMoveDown} disabled={!onMoveDown} style={{ display: "flex", padding: "4px 6px", borderRadius: 6, background: "none", border: `1px solid ${T.tertiary}30`, cursor: onMoveDown ? "pointer" : "default", opacity: onMoveDown ? 1 : 0.35 }}><ArrowDown size={12} color={T.tertiary} /></button>
+          <button onClick={onRemove} style={{ background: "none", border: "none", cursor: "pointer", padding: 2, display: "flex" }}><X size={14} color={T.tertiary} /></button>
+        </div>
+      </div>
+      <input value={prompt || ""} onChange={(e) => onChange({ prompt: e.target.value })} placeholder="What should people submit? (e.g. Your best camp setup photo)" style={{ ...field, marginBottom: 10 }} />
+      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <label style={{ fontFamily: sans, fontSize: 11, color: T.tertiary, display: "flex", alignItems: "center", gap: 6 }}>Entries per person
+          <select value={maxPerUser || 1} onChange={(e) => onChange({ maxPerUser: Number(e.target.value) })} style={{ padding: "6px 8px", borderRadius: 6, background: T.darkBg, border: `1px solid ${T.charcoal}`, color: T.white, fontFamily: sans, fontSize: 12 }}>{[1, 2, 3, 5].map(n => <option key={n} value={n}>{n}</option>)}</select>
+        </label>
+        <select value={closeHours == null ? 0 : closeHours} onChange={(e) => onChange({ closeHours: Number(e.target.value) })} style={{ flex: 1, minWidth: 150, padding: "8px 10px", borderRadius: 8, background: T.darkBg, border: `1px solid ${T.charcoal}`, color: T.white, fontFamily: sans, fontSize: 12 }}>
+          {keepLabel && <option value={-1}>{keepLabel}</option>}
+          {[[0, "Entries never close"], [72, "Entries close in 3 days"], [168, "Entries close in 1 week"], [336, "Entries close in 2 weeks"], [720, "Entries close in 30 days"]].map(([h, l]) => <option key={h} value={h}>{l}</option>)}
+        </select>
+      </div>
+      <div style={{ fontFamily: serif, fontSize: 11, color: T.tertiary, marginTop: 8, lineHeight: 1.4 }}>Members submit a photo + caption. Approve entries on the thread, then CREATE VOTE POLL turns the approved ones into an image poll.</div>
+    </div>
+  );
+}
+
+function ForumSubmissionCard({ threadId, section, currentUserId, isGuest, onGuestTap, isAdmin, onSectionsUpdated }) {
+  const [rows, setRows] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [caption, setCaption] = useState("");
+  const [file, setFile] = useState(null); // { previewUrl, file }
+  const [msg, setMsg] = useState("");
+  const [lightbox, setLightbox] = useState(null);
+  const [pollQ, setPollQ] = useState("");
+  const [showPollForm, setShowPollForm] = useState(false);
+  const inputRef = useRef(null);
+  const key = section.submissionKey;
+  const closed = !!(section.closesAt && new Date(section.closesAt).getTime() <= Date.now());
+  const load = async () => {
+    const { data } = await supabase.from("forum_submissions").select("id, user_id, image_url, caption, status, created_at").eq("thread_id", threadId).eq("submission_key", key).order("created_at", { ascending: false });
+    const list = data || [];
+    const ids = Array.from(new Set(list.map(r => r.user_id)));
+    const profs = {};
+    if (ids.length) { const { data: p } = await supabase.from("profiles").select("id, handle, full_name, avatar_url").in("id", ids); (p || []).forEach(x => { profs[x.id] = x; }); }
+    setRows(list.map(r => ({ ...r, profile: profs[r.user_id] || null })));
+  };
+  useEffect(() => { load(); }, [threadId, key]);
+  useEffect(() => {
+    const ch = supabase.channel(`forum_sub_${threadId}_${key}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "forum_submissions", filter: `thread_id=eq.${threadId}` }, () => load())
+      .subscribe();
+    return () => { try { supabase.removeChannel(ch); } catch (e) {} };
+  }, [threadId, key]);
+  const all = rows || [];
+  const mine = all.filter(r => r.user_id === currentUserId);
+  const approved = all.filter(r => r.status === "approved");
+  const pendingCount = all.filter(r => r.status === "pending").length;
+  const maxPer = Math.max(1, Number(section.maxPerUser) || 1);
+  const canEnter = !!currentUserId && !isGuest && !closed && mine.filter(r => r.status !== "rejected").length < maxPer;
+  const pick = async (e) => {
+    const f = e.target.files && e.target.files[0]; e.target.value = "";
+    if (!f) return;
+    if (!/^image\//.test(f.type)) { setMsg("Images only."); return; }
+    try { const previewUrl = await fileToPreviewDataUrl(f); setFile({ previewUrl, file: f }); setMsg(""); } catch (_) { setMsg("Couldn't read that image."); }
+  };
+  const submit = async () => {
+    if (!file || busy) return;
+    setBusy(true); setMsg("");
+    try {
+      const uploaded = await uploadPostPhotoList([{ url: file.previewUrl, name: file.file.name, type: "image" }], currentUserId);
+      const u = uploaded && uploaded[0]; const url = u && (typeof u === "string" ? u : u.url);
+      if (!url || !/^https:\/\//.test(url)) throw new Error("Upload failed — try again.");
+      const { error } = await supabase.rpc("forum_submission_create", { p_thread_id: threadId, p_key: key, p_image_url: url, p_caption: caption.trim() || null });
+      if (error) throw error;
+      setFile(null); setCaption(""); setMsg("Entered! An admin will review it before it shows publicly.");
+      load();
+    } catch (e) { setMsg((e && e.message) || "Couldn't submit."); }
+    setBusy(false);
+  };
+  const setStatus = async (r, st) => {
+    setRows(prev => (prev || []).map(x => x.id === r.id ? { ...x, status: st } : x));
+    const { error } = await supabase.rpc("admin_forum_submission_set_status", { p_id: r.id, p_status: st });
+    if (error) { setMsg(error.message); load(); }
+  };
+  const makePoll = async () => {
+    if (busy) return;
+    setBusy(true); setMsg("");
+    const { data, error } = await supabase.rpc("admin_forum_submissions_to_poll", { p_thread_id: threadId, p_key: key, p_question: pollQ.trim() || "Vote for your favorite", p_close_hours: 168, p_multi: false });
+    setBusy(false);
+    if (error) { setMsg(error.message); return; }
+    setShowPollForm(false); setMsg("Vote poll added below.");
+    if (data && data.sections && onSectionsUpdated) onSectionsUpdated(data.sections);
+  };
+  const chipStyle = (st) => { const c = st === "approved" ? T.green : st === "rejected" ? T.red : T.copper; return { fontFamily: sans, fontSize: 8, fontWeight: 800, letterSpacing: 0.8, padding: "2px 6px", borderRadius: 4, color: c, background: "rgba(0,0,0,0.65)" }; };
+  const visible = isAdmin ? all : [...approved, ...mine.filter(m => m.status !== "approved")];
+  const ok = /Entered|added/.test(msg);
+  const dashedBtn = { width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: "12px", borderRadius: 8, background: "none", border: `1px dashed ${T.copper}`, color: T.copper, fontFamily: sans, fontSize: 12, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer", marginBottom: 12 };
+  return (
+    <div style={{ margin: "14px 0", padding: 14, borderRadius: 12, background: T.darkCard, border: `1px solid ${T.charcoal}` }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+        <Camera size={13} color={T.copper} />
+        <span style={{ fontFamily: sans, fontSize: 10, color: T.copper, letterSpacing: 1.2, fontWeight: 700 }}>PHOTO CONTEST</span>
+        <span style={{ marginLeft: "auto", fontFamily: sans, fontSize: 10, color: T.tertiary }}>
+          {rows === null ? "…" : `${approved.length} ${approved.length === 1 ? "entry" : "entries"}${isAdmin && pendingCount ? ` · ${pendingCount} pending` : ""}`}
+          {closed ? " · CLOSED" : section.closesAt ? ` · closes ${new Date(section.closesAt).toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : ""}
+        </span>
+      </div>
+      <div style={{ fontFamily: sans, fontSize: 15, fontWeight: 700, color: T.white, lineHeight: 1.35, marginBottom: 12 }}>{section.prompt || "Submit your photo"}</div>
+      {!closed && (currentUserId && !isGuest ? (
+        canEnter ? (
+          <div style={{ marginBottom: 12 }}>
+            <input ref={inputRef} type="file" accept="image/*" onChange={pick} style={{ display: "none" }} />
+            {file ? (
+              <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+                <img src={file.previewUrl} alt="" style={{ width: 84, height: 84, objectFit: "cover", borderRadius: 8, flexShrink: 0 }} />
+                <div style={{ flex: 1 }}>
+                  <input value={caption} onChange={e => setCaption(e.target.value)} maxLength={200} placeholder="Caption (optional)" style={{ width: "100%", boxSizing: "border-box", padding: "9px 11px", borderRadius: 8, background: T.darkBg, border: `1px solid ${T.charcoal}`, color: T.white, fontFamily: serif, fontSize: 13, outline: "none", marginBottom: 8 }} />
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button onClick={submit} disabled={busy} style={{ flex: 1, padding: "9px", borderRadius: 8, background: T.copper, border: "none", color: T.darkBg, fontFamily: sans, fontSize: 11, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer", opacity: busy ? 0.6 : 1 }}>{busy ? "UPLOADING…" : "SUBMIT ENTRY"}</button>
+                    <button onClick={() => setFile(null)} disabled={busy} style={{ padding: "9px 10px", borderRadius: 8, background: "none", border: `1px solid ${T.charcoal}`, color: T.tertiary, fontFamily: sans, fontSize: 11, cursor: "pointer" }}>CANCEL</button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <button onClick={() => inputRef.current && inputRef.current.click()} style={dashedBtn}><Plus size={14} /> ADD YOUR PHOTO</button>
+            )}
+          </div>
+        ) : <div style={{ fontFamily: serif, fontSize: 12, color: T.tertiary, marginBottom: 12 }}>You're entered — thanks! {mine.some(m => m.status === "pending") ? "Your entry is awaiting review." : ""}</div>
+      ) : (
+        <button onClick={() => onGuestTap && onGuestTap()} style={dashedBtn}>SIGN IN TO ENTER</button>
+      ))}
+      {msg && <div style={{ fontFamily: sans, fontSize: 11, color: ok ? T.green : T.red, marginBottom: 10 }}>{msg}</div>}
+      {isAdmin && approved.length >= 2 && (
+        showPollForm ? (
+          <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+            <input value={pollQ} onChange={e => setPollQ(e.target.value)} placeholder="Poll question (e.g. Best camp setup?)" style={{ flex: 1, minWidth: 0, padding: "9px 11px", borderRadius: 8, background: T.darkBg, border: `1px solid ${T.copper}`, color: T.white, fontFamily: serif, fontSize: 13, outline: "none" }} />
+            <button onClick={makePoll} disabled={busy} style={{ padding: "0 12px", borderRadius: 8, background: T.green, border: "none", color: T.white, fontFamily: sans, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>CREATE</button>
+            <button onClick={() => setShowPollForm(false)} style={{ background: "none", border: "none", cursor: "pointer", padding: 4, display: "flex" }}><X size={14} color={T.tertiary} /></button>
+          </div>
+        ) : (
+          <button onClick={() => setShowPollForm(true)} style={{ width: "100%", padding: "10px", borderRadius: 8, background: T.green, border: "none", color: T.white, fontFamily: sans, fontSize: 11, fontWeight: 700, letterSpacing: 0.8, cursor: "pointer", marginBottom: 12 }}>CREATE VOTE POLL FROM {approved.length} APPROVED ENTRIES</button>
+        )
+      )}
+      {rows === null ? <div style={{ fontFamily: sans, fontSize: 11, color: T.tertiary }}>Loading…</div>
+        : visible.length === 0 ? <div style={{ fontFamily: serif, fontSize: 12, color: T.tertiary }}>No entries yet{closed ? "." : " — be the first."}</div>
+        : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+            {visible.map(r => (
+              <div key={r.id} style={{ position: "relative", aspectRatio: "1", borderRadius: 8, overflow: "hidden", background: T.darkBg, opacity: r.status === "rejected" ? 0.45 : 1 }}>
+                <img src={txImg(r.image_url, 400)} alt={r.caption || ""} onClick={() => setLightbox(r)} style={{ width: "100%", height: "100%", objectFit: "cover", cursor: "pointer", display: "block" }} />
+                {(isAdmin || r.user_id === currentUserId) && r.status !== "approved" && <span style={{ position: "absolute", top: 4, left: 4, ...chipStyle(r.status) }}>{r.status.toUpperCase()}</span>}
+                {r.profile && <span style={{ position: "absolute", left: 4, bottom: 4, right: isAdmin ? 50 : 4, fontFamily: sans, fontSize: 9, color: T.white, textShadow: "0 1px 3px rgba(0,0,0,0.9)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>@{r.profile.handle || r.profile.full_name}</span>}
+                {isAdmin && (
+                  <div style={{ position: "absolute", right: 4, bottom: 4, display: "flex", gap: 3 }}>
+                    {r.status !== "approved" && <button onClick={() => setStatus(r, "approved")} title="Approve" style={{ padding: 4, borderRadius: 6, background: "rgba(0,0,0,0.65)", border: "none", cursor: "pointer", display: "flex" }}><CheckCircle size={14} color={T.green} /></button>}
+                    {r.status !== "rejected" && <button onClick={() => setStatus(r, "rejected")} title="Reject" style={{ padding: 4, borderRadius: 6, background: "rgba(0,0,0,0.65)", border: "none", cursor: "pointer", display: "flex" }}><X size={14} color={T.red} /></button>}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      {lightbox && <ImageCarousel images={visible.map(r => r.image_url)} startIndex={Math.max(0, visible.findIndex(r => r.id === lightbox.id))} onClose={() => setLightbox(null)} />}
+    </div>
+  );
+}
+
 const POLL_CLOSE_CHOICES = [[0, "Never closes"], [24, "Closes in 1 day"], [72, "Closes in 3 days"], [168, "Closes in 1 week"], [336, "Closes in 2 weeks"], [720, "Closes in 30 days"]];
 const newPollOptionId = () => "o_" + Math.random().toString(36).slice(2, 8);
 function ForumPollSectionEditor({ question, options, multi, allowCustom, closeHours, closesAt, onChange, onRemove, onMoveUp, onMoveDown }) {
@@ -8852,7 +9031,26 @@ function ForumPollCard({ threadId, poll, currentUserId, isGuest, onGuestTap, isA
         {closed && <span style={{ fontFamily: sans, fontSize: 10, color: T.tertiary, letterSpacing: 1, fontWeight: 700, marginLeft: "auto", display: "flex", alignItems: "center", gap: 4 }}><Lock size={10} /> CLOSED</span>}
       </div>
       <div style={{ fontFamily: sans, fontSize: 15, fontWeight: 700, color: T.white, lineHeight: 1.35, marginBottom: 12 }}>{poll.question}</div>
-      {options.map(o => {
+      {options.some(o => o.imageUrl) ? (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 8 }}>
+          {options.map(o => {
+            const n = counts[o.id] || 0;
+            const pct = voters > 0 ? Math.round((n / voters) * 100) : 0;
+            const picked = mine.has(o.id);
+            return (
+              <button key={o.id} onClick={() => vote(o.id)} style={{ position: "relative", padding: 0, borderRadius: 10, overflow: "hidden", background: T.darkBg, border: `2px solid ${picked ? T.copper : T.charcoal}`, cursor: canVote || isGuest || !currentUserId ? "pointer" : "default", textAlign: "left", opacity: closed && !picked ? 0.75 : 1 }}>
+                <div style={{ aspectRatio: "1", width: "100%" }}><img src={txImg(o.imageUrl, 600)} alt={o.label || ""} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} /></div>
+                {picked && <span style={{ position: "absolute", top: 6, right: 6, display: "flex" }}><CheckCircle size={18} color={T.copper} fill={T.darkBg} /></span>}
+                {showResults && <div style={{ position: "absolute", left: 0, bottom: 32, height: 4, width: `${pct}%`, background: picked ? T.copper : T.tertiary }} />}
+                <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 8px" }}>
+                  <span style={{ flex: 1, fontFamily: sans, fontSize: 11, color: picked ? T.white : T.warmStone, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{o.label}{o.handle ? <span style={{ color: T.tertiary }}> · @{o.handle}</span> : null}</span>
+                  {showResults && <span style={{ fontFamily: sans, fontSize: 11, fontWeight: 700, color: picked ? T.copper : T.tertiary }}>{pct}%</span>}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      ) : options.map(o => {
         const n = counts[o.id] || 0;
         const pct = voters > 0 ? Math.round((n / voters) * 100) : 0;
         const picked = mine.has(o.id);
@@ -9543,7 +9741,9 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
       ? thread.sections.map(s => (s && s.type === "url")
           ? { id: newSectionId(), type: "url", label: s.label || "", url: s.url || "" }
           : (s && s.type === "poll")
-          ? { id: newSectionId(), type: "poll", pollId: s.pollId || newSectionId(), question: s.question || "", options: Array.isArray(s.options) ? s.options.map(o => ({ id: o.id || newPollOptionId(), label: o.label || "", custom: !!o.custom, added_by: o.added_by || null })) : [], multi: !!s.multi, allowCustom: !!s.allowCustom, closesAt: s.closesAt || null, closeHours: s.closesAt ? -1 : 0 }
+          ? { id: newSectionId(), type: "poll", pollId: s.pollId || newSectionId(), question: s.question || "", options: Array.isArray(s.options) ? s.options.map(o => ({ id: o.id || newPollOptionId(), label: o.label || "", custom: !!o.custom, added_by: o.added_by || null, imageUrl: o.imageUrl || null, handle: o.handle || null, submissionId: o.submissionId || null })) : [], multi: !!s.multi, allowCustom: !!s.allowCustom, closesAt: s.closesAt || null, closeHours: s.closesAt ? -1 : 0 }
+          : (s && s.type === "submission")
+          ? { id: newSectionId(), type: "submission", submissionKey: s.submissionKey || newSubmissionKey(), prompt: s.prompt || "", maxPerUser: s.maxPerUser || 1, closesAt: s.closesAt || null, closeHours: s.closesAt ? -1 : 0 }
           : { id: newSectionId(), subheading: s.subheading || "", body: s.body || "", videoUrl: s.videoUrl || "" })
       : [{ id: newSectionId(), subheading: "", body: thread.body || "" }];
     setEditSections(fromSections);
@@ -9580,13 +9780,22 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
   const [ntInterestOverrides, setNtInterestOverrides] = useState({});
   const addUrlSection = () => setNtSections(prev => [...prev, { id: newSectionId(), type: "url", label: "", url: "" }]);
   const addEditUrlSection = () => setEditSections(prev => [...prev, { id: newSectionId(), type: "url", label: "", url: "" }]);
+  const newSubmissionSection = () => ({ id: newSectionId(), type: "submission", submissionKey: newSubmissionKey(), prompt: "", maxPerUser: 1, closesAt: null, closeHours: 0 });
+  const addSubmissionSection = () => setNtSections(prev => [...prev, newSubmissionSection()]);
+  const addEditSubmissionSection = () => setEditSections(prev => [...prev, newSubmissionSection()]);
+  const finalizeSubmissionSection = (s) => {
+    const prompt = (s.prompt || "").trim();
+    if (!prompt) return null;
+    const closesAt = s.closeHours === -1 ? (s.closesAt || null) : (s.closeHours > 0 ? new Date(Date.now() + s.closeHours * 3600 * 1000).toISOString() : null);
+    return { type: "submission", submissionKey: s.submissionKey || newSubmissionKey(), prompt, maxPerUser: Math.max(1, Number(s.maxPerUser) || 1), closesAt };
+  };
   const newPollSection = () => ({ id: newSectionId(), type: "poll", pollId: "poll_" + Math.random().toString(36).slice(2, 10), question: "", options: [{ id: newPollOptionId(), label: "" }, { id: newPollOptionId(), label: "" }], multi: false, allowCustom: false, closesAt: null, closeHours: 0 });
   const addPollSection = () => setNtSections(prev => [...prev, newPollSection()]);
   const addEditPollSection = () => setEditSections(prev => [...prev, newPollSection()]);
   // Editor poll → persisted section. Drops the poll when it's incomplete.
   const finalizePollSection = (s) => {
     const question = (s.question || "").trim();
-    const options = (Array.isArray(s.options) ? s.options : []).map(o => { const x = { id: o.id, label: (o.label || "").trim() }; if (o.custom) { x.custom = true; if (o.added_by) x.added_by = o.added_by; } return x; }).filter(o => o.label);
+    const options = (Array.isArray(s.options) ? s.options : []).map(o => { const x = { id: o.id, label: (o.label || "").trim() }; if (o.custom) { x.custom = true; if (o.added_by) x.added_by = o.added_by; } if (o.imageUrl) { x.imageUrl = o.imageUrl; if (o.handle) x.handle = o.handle; if (o.submissionId) x.submissionId = o.submissionId; } return x; }).filter(o => o.label);
     if (!question || options.length < 2) return null;
     const closesAt = s.closeHours === -1 ? (s.closesAt || null) : (s.closeHours > 0 ? new Date(Date.now() + s.closeHours * 3600 * 1000).toISOString() : null);
     return { type: "poll", pollId: s.pollId, question, options, multi: !!s.multi, allowCustom: !!s.allowCustom, closesAt };
@@ -9753,6 +9962,7 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
           continue;
         }
         if (s.type === "poll") { const p = finalizePollSection(s); if (p) processedSections.push(p); continue; }
+        if (s.type === "submission") { const p = finalizeSubmissionSection(s); if (p) processedSections.push(p); continue; }
         const subheading = (s.subheading || "").trim();
         const rawBody = (s.body || "").trim();
         const processedBody = await processForumBodyImages(rawBody, currentUserId);
@@ -9950,6 +10160,8 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
                 <ForumUrlSectionEditor key={s.id} label={s.label} url={s.url} onChange={(patch) => updateSection(s.id, patch)} onRemove={() => removeSection(s.id)} onMoveUp={i > 0 ? () => moveSection(s.id, -1) : null} onMoveDown={i < ntSections.length - 1 ? () => moveSection(s.id, 1) : null} />
               ) : s.type === "poll" ? (
                 <ForumPollSectionEditor key={s.id} question={s.question} options={s.options} multi={s.multi} allowCustom={s.allowCustom} closeHours={s.closeHours} closesAt={s.closesAt} onChange={(patch) => updateSection(s.id, patch)} onRemove={() => removeSection(s.id)} onMoveUp={i > 0 ? () => moveSection(s.id, -1) : null} onMoveDown={i < ntSections.length - 1 ? () => moveSection(s.id, 1) : null} />
+              ) : s.type === "submission" ? (
+                <ForumSubmissionSectionEditor key={s.id} prompt={s.prompt} maxPerUser={s.maxPerUser} closeHours={s.closeHours} closesAt={s.closesAt} onChange={(patch) => updateSection(s.id, patch)} onRemove={() => removeSection(s.id)} onMoveUp={i > 0 ? () => moveSection(s.id, -1) : null} onMoveDown={i < ntSections.length - 1 ? () => moveSection(s.id, 1) : null} />
               ) : (
                 <ForumSectionEditor
                   key={s.id}
@@ -9982,6 +10194,9 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
                   </button>
                   <button onClick={addPollSection} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 12px", borderRadius: 8, background: "none", border: `1px dashed ${T.copper}60`, cursor: "pointer", fontFamily: sans, fontSize: 12, color: T.copper, letterSpacing: 1, fontWeight: 600, marginBottom: 12 }}>
                     <BarChart3 size={14} color={T.copper} /> ADD POLL
+                  </button>
+                  <button onClick={addSubmissionSection} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 12px", borderRadius: 8, background: "none", border: `1px dashed ${T.copper}60`, cursor: "pointer", fontFamily: sans, fontSize: 12, color: T.copper, letterSpacing: 1, fontWeight: 600, marginBottom: 12 }}>
+                    <Camera size={14} color={T.copper} /> ADD PHOTO CONTEST
                   </button>
                   {(!Array.isArray(interestLists) || interestLists.length === 0) && (
                     <div style={{ marginBottom: 12, fontFamily: serif, fontSize: 11, color: T.tertiary, lineHeight: 1.4 }}>Launch page tagging appears here once an interest list exists (Admin → Interest Lists → + NEW).</div>
@@ -10593,6 +10808,9 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
               <div style={{ fontFamily: serif, fontSize: 14, color: T.warmStone, lineHeight: 1.6, margin: 0 }}>
                 <div dangerouslySetInnerHTML={{ __html: thRbCSS }} />
                 {selectedThread.sections.map((s, i) => {
+                  if (s && s.type === "submission" && s.submissionKey) {
+                    return <ForumSubmissionCard key={s.submissionKey} threadId={selectedThread.id} section={s} currentUserId={currentUserId} isGuest={isGuest} onGuestTap={onGuestTap} isAdmin={isAdmin} onSectionsUpdated={(sections) => setSelectedThread(prev => prev ? { ...prev, sections } : prev)} />;
+                  }
                   if (s && s.type === "poll" && s.pollId && s.question && Array.isArray(s.options) && s.options.length >= 2) {
                     return <ForumPollCard key={s.pollId} threadId={selectedThread.id} poll={s} currentUserId={currentUserId} isGuest={isGuest} onGuestTap={onGuestTap} isAdmin={isAdmin} />;
                   }
@@ -10842,6 +11060,7 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
                   const processedSections = [];
                   for (const s of editSections) {
                     if (s.type === "poll") { const p = finalizePollSection(s); if (p) processedSections.push(p); continue; }
+                    if (s.type === "submission") { const p = finalizeSubmissionSection(s); if (p) processedSections.push(p); continue; }
                     if (s.type === "url") { // admin link button — kept only when the URL is real
                       const u = (s.url || "").trim();
                       if (/^https?:\/\/\S+/i.test(u)) processedSections.push({ type: "url", label: (s.label || "").trim() || "Open link", url: u });
@@ -10933,6 +11152,8 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
                     <ForumUrlSectionEditor key={s.id} label={s.label} url={s.url} onChange={(patch) => updateEditSection(s.id, patch)} onRemove={() => removeEditSection(s.id)} onMoveUp={i > 0 ? () => moveEditSection(s.id, -1) : null} onMoveDown={i < editSections.length - 1 ? () => moveEditSection(s.id, 1) : null} />
                   ) : s.type === "poll" ? (
                     <ForumPollSectionEditor key={s.id} question={s.question} options={s.options} multi={s.multi} allowCustom={s.allowCustom} closeHours={s.closeHours} closesAt={s.closesAt} onChange={(patch) => updateEditSection(s.id, patch)} onRemove={() => removeEditSection(s.id)} onMoveUp={i > 0 ? () => moveEditSection(s.id, -1) : null} onMoveDown={i < editSections.length - 1 ? () => moveEditSection(s.id, 1) : null} />
+                  ) : s.type === "submission" ? (
+                    <ForumSubmissionSectionEditor key={s.id} prompt={s.prompt} maxPerUser={s.maxPerUser} closeHours={s.closeHours} closesAt={s.closesAt} onChange={(patch) => updateEditSection(s.id, patch)} onRemove={() => removeEditSection(s.id)} onMoveUp={i > 0 ? () => moveEditSection(s.id, -1) : null} onMoveDown={i < editSections.length - 1 ? () => moveEditSection(s.id, 1) : null} />
                   ) : (
                     <ForumSectionEditor
                       key={s.id}
@@ -10964,6 +11185,11 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
                   {isAdmin && (
                     <button onClick={addEditPollSection} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 12px", borderRadius: 8, background: "none", border: `1px dashed ${T.copper}60`, cursor: "pointer", fontFamily: sans, fontSize: 12, color: T.copper, letterSpacing: 1, fontWeight: 600, marginTop: 8 }}>
                       <BarChart3 size={14} color={T.copper} /> ADD POLL (ADMIN)
+                    </button>
+                  )}
+                  {isAdmin && (
+                    <button onClick={addEditSubmissionSection} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 12px", borderRadius: 8, background: "none", border: `1px dashed ${T.copper}60`, cursor: "pointer", fontFamily: sans, fontSize: 12, color: T.copper, letterSpacing: 1, fontWeight: 600, marginTop: 8 }}>
+                      <Camera size={14} color={T.copper} /> ADD PHOTO CONTEST (ADMIN)
                     </button>
                   )}
                 </>
@@ -40712,7 +40938,7 @@ function BotDraftsAdminScreen({ onBack, onLoad, onSave, onPublish, onReject, onD
       photos: Array.isArray(d.photos) ? d.photos : [],
       sections: (Array.isArray(d.sections) && d.sections.length ? d.sections : [{ subheading: "", body: "" }]).map(s =>
         (s && s.type === "url") ? { id: newId(), type: "url", label: s.label || "", url: s.url || "" }
-        : (s && s.type === "poll") ? { id: newId(), type: "poll", raw: s }   // polls pass through untouched; edit them on the thread after publish
+        : (s && (s.type === "poll" || s.type === "submission")) ? { id: newId(), type: s.type, raw: s }   // polls pass through untouched; edit them on the thread after publish
         : { id: newId(), subheading: (s && s.subheading) || "", body: (s && s.body) || "", videoUrl: (s && s.videoUrl) || "" }),
     });
   };
@@ -40726,7 +40952,7 @@ function BotDraftsAdminScreen({ onBack, onLoad, onSave, onPublish, onReject, onD
     photos: edit.photos,
     sections: edit.sections.map(s => {
       if (s.type === "url") { const u = (s.url || "").trim(); return /^https?:\/\/\S+/i.test(u) ? { type: "url", label: (s.label || "").trim() || "Open link", url: u } : null; }
-      if (s.type === "poll") return s.raw || null;
+      if (s.type === "poll" || s.type === "submission") return s.raw || null;
       const o = { subheading: (s.subheading || "").trim(), body: (s.body || "").trim() }; if (s.videoUrl) o.videoUrl = s.videoUrl; return o;
     }).filter(s => s && (s.type || s.subheading || s.body || s.videoUrl)),
   });
@@ -40815,10 +41041,10 @@ function BotDraftsAdminScreen({ onBack, onLoad, onSave, onPublish, onReject, onD
             <label style={lbl}>BODY</label>
             {edit.sections.map((s, i) => s.type === "url" ? (
               <ForumUrlSectionEditor key={s.id} label={s.label} url={s.url} onChange={(patch) => patchSection(s.id, patch)} onRemove={() => setEdit(e => ({ ...e, sections: e.sections.filter(x => x.id !== s.id) }))} onMoveUp={i > 0 ? () => moveSec(s.id, -1) : null} onMoveDown={i < edit.sections.length - 1 ? () => moveSec(s.id, 1) : null} />
-            ) : s.type === "poll" ? (
+            ) : (s.type === "poll" || s.type === "submission") ? (
               <div key={s.id} style={{ marginBottom: 14, padding: 12, borderRadius: 10, background: T.darkCard, border: `1px solid ${T.copper}50`, display: "flex", alignItems: "center", gap: 8 }}>
-                <BarChart3 size={14} color={T.copper} />
-                <div style={{ flex: 1, minWidth: 0, fontFamily: sans, fontSize: 12, color: T.white, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>Poll: {(s.raw && s.raw.question) || "(untitled)"}</div>
+                {s.type === "poll" ? <BarChart3 size={14} color={T.copper} /> : <Camera size={14} color={T.copper} />}
+                <div style={{ flex: 1, minWidth: 0, fontFamily: sans, fontSize: 12, color: T.white, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{s.type === "poll" ? `Poll: ${(s.raw && s.raw.question) || "(untitled)"}` : `Photo contest: ${(s.raw && s.raw.prompt) || "(untitled)"}`}</div>
                 <button onClick={() => moveSec(s.id, -1)} disabled={i === 0} style={{ background: "none", border: "none", cursor: "pointer", padding: 4, opacity: i === 0 ? 0.3 : 1 }}><ArrowUp size={12} color={T.tertiary} /></button>
                 <button onClick={() => moveSec(s.id, 1)} disabled={i === edit.sections.length - 1} style={{ background: "none", border: "none", cursor: "pointer", padding: 4, opacity: i === edit.sections.length - 1 ? 0.3 : 1 }}><ArrowDown size={12} color={T.tertiary} /></button>
                 <button onClick={() => setEdit(e => ({ ...e, sections: e.sections.filter(x => x.id !== s.id) }))} style={{ background: "none", border: "none", cursor: "pointer", padding: 4 }}><X size={14} color={T.tertiary} /></button>

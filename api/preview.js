@@ -129,11 +129,21 @@ function buildForumThreadSSR(article, canonicalUrl, origin) {
   if (Array.isArray(article.sections) && article.sections.length > 0) {
     sectionsHtml = article.sections.map(s => {
       if (!s) return "";
+      if (s.type === "submission") {
+        // Photo contest: prompt only for crawlers; entries + review are SPA-only.
+        if (!s.prompt) return "";
+        return `<div style="margin:18px 0;padding:14px;border-radius:12px;background:#1A1A1A;border:1px solid #2A2A28;"><div style="font-size:10px;letter-spacing:1.2px;font-weight:700;color:#C49A6C;font-family:'Trebuchet MS',sans-serif;margin-bottom:6px;">PHOTO CONTEST</div><p style="margin:0;font-size:16px;font-weight:700;color:#fff;font-family:'Trebuchet MS',sans-serif;">${escapeHtml(s.prompt)}</p></div>`;
+      }
       if (s.type === "poll") {
         // Admin poll: static question + options for crawlers; voting is SPA-only.
+        // Image polls (from photo contests) render a thumbnail grid instead of a list.
         const opts = Array.isArray(s.options) ? s.options.filter(o => o && o.label) : [];
         if (!s.question || opts.length < 2) return "";
-        return `<div style="margin:18px 0;padding:14px;border-radius:12px;background:#1A1A1A;border:1px solid #2A2A28;"><div style="font-size:10px;letter-spacing:1.2px;font-weight:700;color:#C49A6C;font-family:'Trebuchet MS',sans-serif;margin-bottom:6px;">POLL</div><p style="margin:0 0 10px;font-size:16px;font-weight:700;color:#fff;font-family:'Trebuchet MS',sans-serif;">${escapeHtml(s.question)}</p><ul style="margin:0;padding-left:18px;color:#F5F2ED;">${opts.map(o => `<li style="margin:4px 0;">${escapeHtml(o.label)}</li>`).join("")}</ul></div>`;
+        const isImg = opts.some(o => o.imageUrl);
+        const list = isImg
+          ? `<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;">${opts.map(o => `<figure style="margin:0;"><img src="${escapeHtml(o.imageUrl || "")}" alt="${escapeHtml(o.label)}" loading="lazy" style="width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;display:block;" /><figcaption style="font-size:12px;color:#F5F2ED;margin-top:4px;">${escapeHtml(o.label)}${o.handle ? ` <span style="color:#8B7D6B;">@${escapeHtml(o.handle)}</span>` : ""}</figcaption></figure>`).join("")}</div>`
+          : `<ul style="margin:0;padding-left:18px;color:#F5F2ED;">${opts.map(o => `<li style="margin:4px 0;">${escapeHtml(o.label)}</li>`).join("")}</ul>`;
+        return `<div style="margin:18px 0;padding:14px;border-radius:12px;background:#1A1A1A;border:1px solid #2A2A28;"><div style="font-size:10px;letter-spacing:1.2px;font-weight:700;color:#C49A6C;font-family:'Trebuchet MS',sans-serif;margin-bottom:6px;">POLL</div><p style="margin:0 0 10px;font-size:16px;font-weight:700;color:#fff;font-family:'Trebuchet MS',sans-serif;">${escapeHtml(s.question)}</p>${list}</div>`;
       }
       if (s.type === "url" && /^https?:\/\//i.test(s.url || "")) {
         const esc = (v) => String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
