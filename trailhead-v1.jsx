@@ -8721,14 +8721,14 @@ function ForumSubmissionSectionEditor({ prompt, maxPerUser, closeHours, closesAt
       <input value={prompt || ""} onChange={(e) => onChange({ prompt: e.target.value })} placeholder="What should people submit? (e.g. Your best camp setup photo)" style={{ ...field, marginBottom: 10 }} />
       <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
         <label style={{ fontFamily: sans, fontSize: 11, color: T.tertiary, display: "flex", alignItems: "center", gap: 6 }}>Entries per person
-          <select value={maxPerUser || 1} onChange={(e) => onChange({ maxPerUser: Number(e.target.value) })} style={{ padding: "6px 8px", borderRadius: 6, background: T.darkBg, border: `1px solid ${T.charcoal}`, color: T.white, fontFamily: sans, fontSize: 12 }}>{[1, 2, 3, 5].map(n => <option key={n} value={n}>{n}</option>)}</select>
+          <select value={maxPerUser || 0} onChange={(e) => onChange({ maxPerUser: Number(e.target.value) })} style={{ padding: "6px 8px", borderRadius: 6, background: T.darkBg, border: `1px solid ${T.charcoal}`, color: T.white, fontFamily: sans, fontSize: 12 }}>{[[0, "Unlimited"], [1, "1"], [2, "2"], [3, "3"], [5, "5"], [10, "10"]].map(([n, l]) => <option key={n} value={n}>{l}</option>)}</select>
         </label>
         <select value={closeHours == null ? 0 : closeHours} onChange={(e) => onChange({ closeHours: Number(e.target.value) })} style={{ flex: 1, minWidth: 150, padding: "8px 10px", borderRadius: 8, background: T.darkBg, border: `1px solid ${T.charcoal}`, color: T.white, fontFamily: sans, fontSize: 12 }}>
           {keepLabel && <option value={-1}>{keepLabel}</option>}
           {[[0, "Entries never close"], [72, "Entries close in 3 days"], [168, "Entries close in 1 week"], [336, "Entries close in 2 weeks"], [720, "Entries close in 30 days"]].map(([h, l]) => <option key={h} value={h}>{l}</option>)}
         </select>
       </div>
-      <div style={{ fontFamily: serif, fontSize: 11, color: T.tertiary, marginTop: 8, lineHeight: 1.4 }}>Members submit a photo + caption. Approve entries on the thread, then CREATE VOTE POLL turns the approved ones into an image poll.</div>
+      <div style={{ fontFamily: serif, fontSize: 11, color: T.tertiary, marginTop: 8, lineHeight: 1.4 }}>Members submit photos + captions (as many as the limit allows). Approve entries on the thread, then CREATE VOTE POLL turns the approved ones into an image poll.</div>
     </div>
   );
 }
@@ -8764,8 +8764,9 @@ function ForumSubmissionCard({ threadId, section, currentUserId, isGuest, onGues
   const mine = all.filter(r => r.user_id === currentUserId);
   const approved = all.filter(r => r.status === "approved");
   const pendingCount = all.filter(r => r.status === "pending").length;
-  const maxPer = Math.max(1, Number(section.maxPerUser) || 1);
-  const canEnter = !!currentUserId && !isGuest && !closed && mine.filter(r => r.status !== "rejected").length < maxPer;
+  const maxPer = Math.max(0, Number(section.maxPerUser) || 0); // 0 = unlimited
+  const myLive = mine.filter(r => r.status !== "rejected").length;
+  const canEnter = !!currentUserId && !isGuest && !closed && (maxPer === 0 || myLive < maxPer);
   const pick = async (e) => {
     const f = e.target.files && e.target.files[0]; e.target.value = "";
     if (!f) return;
@@ -8831,7 +8832,7 @@ function ForumSubmissionCard({ threadId, section, currentUserId, isGuest, onGues
                 </div>
               </div>
             ) : (
-              <button onClick={() => inputRef.current && inputRef.current.click()} style={dashedBtn}><Plus size={14} /> ADD YOUR PHOTO</button>
+              <button onClick={() => inputRef.current && inputRef.current.click()} style={dashedBtn}><Plus size={14} /> {myLive > 0 ? "ADD ANOTHER PHOTO" : "ADD YOUR PHOTO"}</button>
             )}
           </div>
         ) : <div style={{ fontFamily: serif, fontSize: 12, color: T.tertiary, marginBottom: 12 }}>You're entered — thanks! {mine.some(m => m.status === "pending") ? "Your entry is awaiting review." : ""}</div>
@@ -9743,7 +9744,7 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
           : (s && s.type === "poll")
           ? { id: newSectionId(), type: "poll", pollId: s.pollId || newSectionId(), question: s.question || "", options: Array.isArray(s.options) ? s.options.map(o => ({ id: o.id || newPollOptionId(), label: o.label || "", custom: !!o.custom, added_by: o.added_by || null, imageUrl: o.imageUrl || null, handle: o.handle || null, submissionId: o.submissionId || null })) : [], multi: !!s.multi, allowCustom: !!s.allowCustom, closesAt: s.closesAt || null, closeHours: s.closesAt ? -1 : 0 }
           : (s && s.type === "submission")
-          ? { id: newSectionId(), type: "submission", submissionKey: s.submissionKey || newSubmissionKey(), prompt: s.prompt || "", maxPerUser: s.maxPerUser || 1, closesAt: s.closesAt || null, closeHours: s.closesAt ? -1 : 0 }
+          ? { id: newSectionId(), type: "submission", submissionKey: s.submissionKey || newSubmissionKey(), prompt: s.prompt || "", maxPerUser: Number(s.maxPerUser) || 0, closesAt: s.closesAt || null, closeHours: s.closesAt ? -1 : 0 }
           : { id: newSectionId(), subheading: s.subheading || "", body: s.body || "", videoUrl: s.videoUrl || "" })
       : [{ id: newSectionId(), subheading: "", body: thread.body || "" }];
     setEditSections(fromSections);
@@ -9780,14 +9781,14 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
   const [ntInterestOverrides, setNtInterestOverrides] = useState({});
   const addUrlSection = () => setNtSections(prev => [...prev, { id: newSectionId(), type: "url", label: "", url: "" }]);
   const addEditUrlSection = () => setEditSections(prev => [...prev, { id: newSectionId(), type: "url", label: "", url: "" }]);
-  const newSubmissionSection = () => ({ id: newSectionId(), type: "submission", submissionKey: newSubmissionKey(), prompt: "", maxPerUser: 1, closesAt: null, closeHours: 0 });
+  const newSubmissionSection = () => ({ id: newSectionId(), type: "submission", submissionKey: newSubmissionKey(), prompt: "", maxPerUser: 0, closesAt: null, closeHours: 0 });
   const addSubmissionSection = () => setNtSections(prev => [...prev, newSubmissionSection()]);
   const addEditSubmissionSection = () => setEditSections(prev => [...prev, newSubmissionSection()]);
   const finalizeSubmissionSection = (s) => {
     const prompt = (s.prompt || "").trim();
     if (!prompt) return null;
     const closesAt = s.closeHours === -1 ? (s.closesAt || null) : (s.closeHours > 0 ? new Date(Date.now() + s.closeHours * 3600 * 1000).toISOString() : null);
-    return { type: "submission", submissionKey: s.submissionKey || newSubmissionKey(), prompt, maxPerUser: Math.max(1, Number(s.maxPerUser) || 1), closesAt };
+    return { type: "submission", submissionKey: s.submissionKey || newSubmissionKey(), prompt, maxPerUser: Math.max(0, Number(s.maxPerUser) || 0), closesAt }; // 0 = unlimited
   };
   const newPollSection = () => ({ id: newSectionId(), type: "poll", pollId: "poll_" + Math.random().toString(36).slice(2, 10), question: "", options: [{ id: newPollOptionId(), label: "" }, { id: newPollOptionId(), label: "" }], multi: false, allowCustom: false, closesAt: null, closeHours: 0 });
   const addPollSection = () => setNtSections(prev => [...prev, newPollSection()]);
