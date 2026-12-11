@@ -56793,7 +56793,18 @@ export default function Trailhead() {
       const { data, error } = await supabase.functions.invoke("shopify-bounty-payout", {
         body: { user_id, amount_cents, submission_ids, method, reference, notes },
       });
-      if (error) { console.error("[issueBountyPayout]", error); return { error: error.message }; }
+      if (error) {
+        // supabase-js hides the function's JSON body behind error.context
+        // (a Response) on non-2xx — read it so the admin sees the REAL
+        // reason (Shopify scope / customer create / etc.), not the generic
+        // "non-2xx status code".
+        let body = null;
+        try { if (error.context && typeof error.context.json === "function") body = await error.context.json(); } catch (_) {}
+        console.error("[issueBountyPayout]", error, body);
+        const detail = body && body.detail;
+        const detailStr = detail ? (typeof detail === "string" ? detail : JSON.stringify(detail)).slice(0, 400) : "";
+        return { error: (body && body.error) ? `${body.error}${detailStr ? " — " + detailStr : ""}` : error.message, detail };
+      }
       if (data && data.ok === false) return { error: data.error || "Payout failed", detail: data.detail };
       return { ok: true, data };
     } catch (e) { console.error("[issueBountyPayout] failed", e); return { error: "Network error" }; }
