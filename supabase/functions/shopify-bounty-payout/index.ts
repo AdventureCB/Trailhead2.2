@@ -172,6 +172,7 @@ Deno.serve(async (req) => {
   const { data: authRow } = await sb.auth.admin.getUserById(userId);
   const targetEmail = authRow?.user?.email || null;
 
+  let customerWarning: string | null = null;
   // ── 3b) Resolve or create the Shopify customer ──
   // Gift cards MUST be attached to a customer record to (a) show a name
   // in the Shopify admin and (b) auto-apply at checkout for the signed-
@@ -217,17 +218,25 @@ Deno.serve(async (req) => {
         body: JSON.stringify(createBody),
       });
       if (createStatus < 200 || createStatus >= 300 || !createBodyResp?.customer?.id) {
-        return json({ ok: false, error: "Shopify customer create failed", detail: createBodyResp }, 502);
+        // Don't block the payout on this — the card still works without a
+        // customer link, it just won't auto-apply at checkout. Seen when
+        // the app token lacks write_customers (403). Step 3c attaches the
+        // card the next time a customer id is resolved.
+        console.warn("[shopify-bounty-payout] customer create failed; issuing unlinked card", createStatus, createBodyResp);
+        customerWarning = `Gift card issued but not linked to a Shopify customer (customer create returned ${createStatus}${createStatus === 403 ? " — app token lacks write_customers scope" : ""}). It still works; link it in Shopify admin if needed.`;
+      } else {
+        resolvedCustomerId = String(createBodyResp.customer.id);
       }
-      resolvedCustomerId = String(createBodyResp.customer.id);
     }
-    // Cache on the profile so subsequent gift card top-ups skip this step.
-    targetProfile.shopify_customer_id = resolvedCustomerId;
-    const { error: cacheErr } = await sb
-      .from("profiles")
-      .update({ shopify_customer_id: resolvedCustomerId })
-      .eq("id", userId);
-    if (cacheErr) console.warn("[shopify-bounty-payout] shopify_customer_id cache failed", cacheErr);
+    if (resolvedCustomerId) {
+      // Cache on the profile so subsequent gift card top-ups skip this step.
+      targetProfile.shopify_customer_id = resolvedCustomerId;
+      const { error: cacheErr } = await sb
+        .from("profiles")
+        .update({ shopify_customer_id: resolvedCustomerId })
+        .eq("id", userId);
+      if (cacheErr) console.warn("[shopify-bounty-payout] shopify_customer_id cache failed", cacheErr);
+    }
   }
 
   // ── 3c) Belt-and-suspenders: if the user already has a gift card but it
@@ -513,5 +522,6 @@ Deno.serve(async (req) => {
     payout_id: payoutId,
     method: payoutMethod,
     gift_card: payoutMethod === "manual" ? null : { last4: updatedLast4, balance_cents: updatedBalanceCents },
+    warning: customerWarning,
   });
 });

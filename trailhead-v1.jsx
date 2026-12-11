@@ -56803,9 +56803,12 @@ export default function Trailhead() {
         console.error("[issueBountyPayout]", error, body);
         const detail = body && body.detail;
         const detailStr = detail ? (typeof detail === "string" ? detail : JSON.stringify(detail)).slice(0, 400) : "";
-        return { error: (body && body.error) ? `${body.error}${detailStr ? " — " + detailStr : ""}` : error.message, detail };
+        return { error: (body && body.error) ? `${body.error}${detailStr ? " — " + detailStr : ""}` : error.message };
       }
       if (data && data.ok === false) return { error: data.error || "Payout failed", detail: data.detail };
+      if (data && data.warning) {
+        try { window.dispatchEvent(new CustomEvent("trailhead:upload_rejected", { detail: { message: data.warning } })); } catch (_) {}
+      }
       return { ok: true, data };
     } catch (e) { console.error("[issueBountyPayout] failed", e); return { error: "Network error" }; }
   };
