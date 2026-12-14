@@ -8875,6 +8875,64 @@ function ForumSubmissionCard({ threadId, section, currentUserId, isGuest, onGues
   );
 }
 
+// Members-only reading window, seen by a signed-out visitor who followed a
+// link. The server withholds the body (RLS) — we only have the teaser
+// (title / hero / window end) — so the "content" under the blur is a
+// skeleton, not the real text. Overlay = sign-in CTA + live countdown to
+// when the thread goes public.
+function formatCountdown(ms) {
+  if (ms <= 0) return "now";
+  const s = Math.floor(ms / 1000);
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m ${String(sec).padStart(2, "0")}s`;
+  return `${m}m ${String(sec).padStart(2, "0")}s`;
+}
+function ForumMembersOnlyGate({ thread, until, onSignIn }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  const remaining = until ? until.getTime() - now : 0;
+  const expired = remaining <= 0;
+  const hero = thread && thread.photos && thread.photos[0] ? (typeof thread.photos[0] === "string" ? thread.photos[0] : thread.photos[0].url) : null;
+  // Deterministic skeleton so it doesn't jitter on each tick.
+  const lines = [92, 100, 97, 64, 0, 88, 100, 95, 100, 71, 0, 100, 90, 83, 100, 58];
+  const btn = { width: "100%", padding: "13px 16px", borderRadius: 8, border: "none", fontFamily: sans, fontSize: 12, fontWeight: 800, letterSpacing: 1, cursor: "pointer" };
+  return (
+    <div style={{ position: "relative", borderRadius: 12, overflow: "hidden", minHeight: 420 }}>
+      <div aria-hidden="true" style={{ filter: "blur(7px)", opacity: 0.55, userSelect: "none", pointerEvents: "none", padding: "4px 2px" }}>
+        {hero && <img src={txImg(hero, 800)} alt="" style={{ width: "100%", height: 190, objectFit: "cover", borderRadius: 10, display: "block", marginBottom: 14 }} />}
+        {lines.map((w, i) => w === 0
+          ? <div key={i} style={{ height: 14 }} />
+          : <div key={i} style={{ height: 11, width: `${w}%`, borderRadius: 6, background: T.warmStone, marginBottom: 9, opacity: 0.8 }} />)}
+      </div>
+      <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", padding: 16, background: "linear-gradient(180deg, rgba(17,17,17,0.15) 0%, rgba(17,17,17,0.55) 100%)" }}>
+        <div style={{ width: "100%", maxWidth: 340, padding: "20px 18px", borderRadius: 14, background: "rgba(26,26,26,0.96)", border: `1px solid ${T.copper}60`, boxShadow: "0 12px 40px rgba(0,0,0,0.6)", textAlign: "center" }}>
+          <div style={{ width: 44, height: 44, borderRadius: 22, background: `${T.copper}22`, display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 10px" }}><Lock size={20} color={T.copper} /></div>
+          <div style={{ fontFamily: sans, fontSize: 11, color: T.copper, fontWeight: 800, letterSpacing: 1.6, marginBottom: 6 }}>MEMBERS ONLY</div>
+          <div style={{ fontFamily: serif, fontSize: 13, color: T.warmStone, lineHeight: 1.5, marginBottom: 14 }}>
+            {expired ? "This thread is now public." : "Trailhub members are reading this first. Join free to read it right now — or wait it out."}
+          </div>
+          {!expired && (
+            <div style={{ padding: "10px 12px", borderRadius: 10, background: T.darkBg, border: `1px solid ${T.charcoal}`, marginBottom: 14 }}>
+              <div style={{ fontFamily: sans, fontSize: 9, color: T.tertiary, letterSpacing: 1.4, fontWeight: 700, marginBottom: 4 }}>PUBLIC IN</div>
+              <div style={{ fontFamily: sans, fontSize: 24, color: T.white, fontWeight: 800, letterSpacing: 0.5, fontVariantNumeric: "tabular-nums" }}>{formatCountdown(remaining)}</div>
+              <div style={{ fontFamily: sans, fontSize: 10, color: T.tertiary, marginTop: 2 }}>{until.toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</div>
+            </div>
+          )}
+          {expired ? (
+            <button onClick={() => { try { window.location.reload(); } catch (_) {} }} style={{ ...btn, background: T.copper, color: T.darkBg }}>READ IT NOW</button>
+          ) : (
+            <>
+              <button onClick={() => onSignIn && onSignIn()} style={{ ...btn, background: T.copper, color: T.darkBg, marginBottom: 8 }}>SIGN IN TO READ NOW</button>
+              <button onClick={() => onSignIn && onSignIn()} style={{ ...btn, background: "none", border: `1px solid ${T.charcoal}`, color: T.warmStone }}>CREATE A FREE ACCOUNT</button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const POLL_CLOSE_CHOICES = [[0, "Never closes"], [24, "Closes in 1 day"], [72, "Closes in 3 days"], [168, "Closes in 1 week"], [336, "Closes in 2 weeks"], [720, "Closes in 30 days"]];
 const newPollOptionId = () => "o_" + Math.random().toString(36).slice(2, 8);
 function ForumPollSectionEditor({ question, options, multi, allowCustom, closeHours, closesAt, onChange, onRemove, onMoveUp, onMoveDown }) {
@@ -9586,6 +9644,16 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
     // threadsBySub / cats update gives the effect another try. Root-side
     // openForumThread kicks off a supabase fetch for unknown threads.
   }, [pendingThread, threadsBySub, cats]);
+  // The visitor signed in while looking at the gate: the real row lands in
+  // threadsBySub on the post-auth hydrate — swap it in for the teaser so the
+  // body + replies appear without a reload.
+  useEffect(() => {
+    if (isGuest || !selectedThread || !selectedThread.gated) return;
+    for (const sn of Object.keys(threadsBySub || {})) {
+      const t = (threadsBySub[sn] || []).find(x => x.id === selectedThread.id);
+      if (t) { setSelectedThread(t); if (onLoadForumReplies) onLoadForumReplies(t.id); return; }
+    }
+  }, [isGuest, threadsBySub, selectedThread]);
   // Subcategory landing deep-link — `/forum/<sub-slug>` lands here. Walk
   // forumData.categories to find the matching cat/sub display objects and
   // jump straight into the threads list for that subcategory.
@@ -10303,6 +10371,9 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
   // ─── Thread Detail View ───
   if (view === "thread" && selectedThread) {
     const allPosts = (repliesByThread || {})[selectedThread.id] || [];
+    // Signed-out visitor inside a members-only window — body is replaced by
+    // the gate, and replies stay hidden too (they'd leak the discussion).
+    const gatedForGuest = !!(isGuest && selectedThread.membersOnlyUntil && new Date(selectedThread.membersOnlyUntil) > new Date());
 
     const toggleThreadHeart = () => {
       if (isGuest) { onGuestTap && onGuestTap(); return; }
@@ -10788,14 +10859,7 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
             // this is the teaser path from a share link.)
             const gateUntil = selectedThread.membersOnlyUntil ? new Date(selectedThread.membersOnlyUntil) : null;
             if (isGuest && gateUntil && gateUntil > new Date()) {
-              return (
-                <div style={{ padding: 18, borderRadius: 12, background: T.darkCard, border: `1px solid ${T.copper}50`, textAlign: "center" }}>
-                  <Lock size={22} color={T.copper} style={{ marginBottom: 8 }} />
-                  <div style={{ fontFamily: sans, fontSize: 12, color: T.copper, fontWeight: 700, letterSpacing: 1.2, marginBottom: 6 }}>MEMBERS ONLY</div>
-                  <div style={{ fontFamily: serif, fontSize: 13, color: T.white, lineHeight: 1.5, marginBottom: 14 }}>This thread is for Trailhub members until {gateUntil.toLocaleDateString("en-US", { month: "short", day: "numeric" })}. Sign in free to read it now.</div>
-                  <button onClick={() => onGuestTap && onGuestTap()} style={{ padding: "12px 20px", borderRadius: 8, background: T.copper, color: T.darkBg, border: "none", fontFamily: sans, fontSize: 12, fontWeight: 800, letterSpacing: 1, cursor: "pointer" }}>SIGN IN TO READ</button>
-                </div>
-              );
+              return <ForumMembersOnlyGate thread={selectedThread} until={gateUntil} onSignIn={onGuestTap} />;
             }
             const hasSections = Array.isArray(selectedThread.sections) && selectedThread.sections.length > 0;
             if (!hasSections && !selectedThread.body) return null;
@@ -10879,7 +10943,7 @@ function ForumScreen({ pendingThread, onPendingHandled, onLoadThreadTeaser, pend
         </div>
 
         {/* Replies */}
-        {allPosts.length > 0 && (() => {
+        {allPosts.length > 0 && !gatedForGuest && (() => {
           // Separate top-level replies and sub-replies
           const topLevel = [];
           const subReplies = {}; // { parentIdx: [reply, ...] }
@@ -51340,7 +51404,28 @@ export default function Trailhead() {
           }
         }
       }
-      if (!row) return false;
+      if (!row) {
+        // Nothing readable under this slug. For a signed-out visitor that
+        // usually means a members-only window (RLS withholds the row) — ask
+        // the teaser RPC and, if so, route straight to the gated thread
+        // view instead of letting the 3.5 s fallback dump them on the sub.
+        try {
+          const { data: teaserRows } = await supabase.rpc("forum_thread_teaser", { p_id: null, p_slug: threadSlug });
+          const tz = teaserRows && teaserRows[0];
+          if (tz && tz.members_only_until && new Date(tz.members_only_until).getTime() > Date.now()) {
+            setPendingThread({ threadId: tz.id, catName: "", subName: "" });
+            setPendingForumNav(null);
+            try {
+              if (typeof window !== "undefined" && window.history && tz.subcategory_slug && tz.slug) {
+                const target = `/forum/${tz.subcategory_slug}/${tz.slug}`;
+                if (window.location.pathname !== target) window.history.replaceState(null, "", target);
+              }
+            } catch (_) {}
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      }
       let prof = null;
       if (row.user_id) {
         try {
