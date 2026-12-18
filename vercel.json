@@ -60,6 +60,10 @@
       "destination": "/api/preview?type=forum-thread&sub=:sub&slug=:slug"
     },
     {
+      "source": "/forum",
+      "destination": "/api/preview?type=forum-index"
+    },
+    {
       "source": "/forum/:sub",
       "destination": "/api/preview?type=forum-sub&sub=:sub"
     },

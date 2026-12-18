@@ -78,8 +78,15 @@ module.exports = async function handler(req, res) {
     supabaseFetch("forum_subcategories", "select=slug,updated_at,created_at&order=sort_order.asc&limit=2000"),
     supabaseFetch("forum_threads", "select=slug,subcategory_slug,user_id,updated_at,created_at&order=updated_at.desc&limit=10000"),
     supabaseFetch("trip_reports", "status=eq.published&select=slug,user_id,updated_at,created_at,kind,visibility&order=updated_at.desc&limit=10000"),
-    supabaseFetch("builds", "select=id,user_id,updated_at,created_at&order=updated_at.desc&limit=10000"),
-    supabaseFetch("camping_spots", "visibility=eq.public&select=id,user_id,description,photos,photo_url,updated_at,created_at&order=updated_at.desc&limit=10000"),
+    // JSON-path selects pull just the fields the thin-build rule needs
+    // (not the whole build_data blob).
+    supabaseFetch("builds", "select=id,user_id,updated_at,created_at,hero_img,story:build_data->>buildStory,mainPhotos:build_data->mainPhotos,suspension:build_data->suspension,tires:build_data->tires,wheels:build_data->wheels,transmission:build_data->transmission,bumpers:build_data->bumpers,armor:build_data->armor,lighting:build_data->lighting,rack:build_data->rack,winch:build_data->winch,otherMods:build_data->otherMods&order=updated_at.desc&limit=10000"),
+    // Only community-contributed spots are indexable (see api/preview.js):
+    // user-added spots + seeded spots that members have added photos to.
+    Promise.all([
+      supabaseFetch("camping_spots", "visibility=eq.public&source=eq.user&select=id,user_id,photos,updated_at,created_at&order=updated_at.desc&limit=10000"),
+      supabaseFetch("camping_spots", "visibility=eq.public&source=neq.user&photos=neq.[]&select=id,user_id,photos,updated_at,created_at&order=updated_at.desc&limit=10000"),
+    ]).then(([own, seeded]) => [...own, ...seeded.filter(r => Array.isArray(r.photos) && r.photos.some(p => p && typeof p === "object" && p.added_by))]),
     // Public profiles with a handle set. Each becomes a /users/<handle>
     // E-E-A-T hub page linking to all the user's content. Filter
     // is_public=true so private accounts stay out of search results.
@@ -149,8 +156,13 @@ module.exports = async function handler(req, res) {
   });
 
   // Vehicle builds — public.
+  const hasModValue = (m) => Array.isArray(m) ? m.some(x => x && String(typeof x === "object" ? x.value : x).trim()) : (m && typeof m === "object" ? !!String(m.value || "").trim() : !!String(m || "").trim());
   builds.forEach(row => {
     if (!row || !row.id) return;
+    // Thin builds (no photos, no story, no mods) are noindex — leave them out.
+    const hasPhotos = !!row.hero_img || (Array.isArray(row.mainPhotos) && row.mainPhotos.length > 0);
+    const hasMods = ["suspension", "tires", "wheels", "transmission", "bumpers", "armor", "lighting", "rack", "winch", "otherMods"].some(k => hasModValue(row[k]));
+    if (!hasPhotos && !String(row.story || "").trim() && !hasMods) return;
     const lastmod = row.updated_at || row.created_at || now;
     urls.push(urlEntry(`${origin}/builds/${row.id}`, lastmod, "monthly", "0.6"));
   });
@@ -158,9 +170,6 @@ module.exports = async function handler(req, res) {
   // Camping spots — public visibility only.
   campingSpots.forEach(row => {
     if (!row || !row.id) return;
-    // Thin spots (no notes, no photos) are noindex — leave them out.
-    const hasPhotos = (Array.isArray(row.photos) && row.photos.length > 0) || !!row.photo_url;
-    if (!String(row.description || "").trim() && !hasPhotos) return;
     const lastmod = row.updated_at || row.created_at || now;
     urls.push(urlEntry(`${origin}/spots/${row.id}`, lastmod, "monthly", "0.6"));
   });

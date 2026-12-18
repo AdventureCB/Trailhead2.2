@@ -44,6 +44,37 @@ const LPO_HQ = {
 // so admin renames + new subs propagate to SSR/OG within a minute without
 // hitting Supabase on every request. Stale-cache fallback if the fetch
 // fails so previews keep working through transient DB hiccups.
+// Vehicle-build content helpers. `build_data` mods are stored per category
+// as Array<{value, photo[], link}> (legacy: a single object or a string).
+// Mirrors BUILD_MOD_CATEGORIES / toModList in trailhead-v1.jsx.
+const BUILD_MOD_LABELS = [
+  ["suspension", "Suspension"], ["tires", "Tires"], ["wheels", "Wheels"],
+  ["transmission", "Transmission / Gearing"], ["bumpers", "Bumpers"], ["armor", "Armor"],
+  ["lighting", "Lighting"], ["rack", "Rack / Storage"], ["winch", "Winch"], ["otherMods", "Other Mods"],
+];
+function buildModEntries(raw) {
+  const list = Array.isArray(raw) ? raw : (raw && typeof raw === "object") ? [raw] : (typeof raw === "string" && raw.trim() ? [{ value: raw }] : []);
+  return list
+    .map(m => (m && typeof m === "object") ? { value: String(m.value || "").trim(), link: /^https?:\/\//i.test(String(m.link || "")) ? String(m.link).trim() : "" } : { value: String(m || "").trim(), link: "" })
+    .filter(m => m.value);
+}
+function summarizeBuildData(d) {
+  d = d && typeof d === "object" ? d : {};
+  const mods = BUILD_MOD_LABELS
+    .map(([key, label]) => ({ key, label, items: buildModEntries(d[key]) }))
+    .filter(c => c.items.length > 0);
+  const story = String(d.buildStory || "").trim();
+  const camper = d.hasCamper || d.camperMake || d.camperModel
+    ? { make: String(d.camperMake || "").trim(), model: String(d.camperModel || "").trim(), link: /^https?:\/\//i.test(String(d.camperLink || "")) ? String(d.camperLink).trim() : "" }
+    : null;
+  if (camper && !camper.make && !camper.model) { /* hasCamper with nothing filled */ }
+  const photos = (Array.isArray(d.mainPhotos) ? d.mainPhotos : [])
+    .map(p => typeof p === "string" ? { url: p, alt: "" } : (p && p.url ? { url: p.url, alt: p.alt || "" } : null))
+    .filter(p => p && /^https?:\/\//i.test(p.url));
+  const modCount = mods.reduce((n, c) => n + c.items.length, 0);
+  return { mods, modCount, story, camper: camper && (camper.make || camper.model) ? camper : null, photos };
+}
+
 let FORUM_SUB_TO_INFO = {};
 let FORUM_SUBS_LOADED_AT = 0;
 const FORUM_SUBS_TTL_MS = 60_000;
@@ -578,6 +609,7 @@ async function resolveEntity(type, id) {
         spotType: row.spot_type,
         fee: row.fee,
         source: row.source,
+        photos: Array.isArray(row.photos) ? row.photos : [],
         createdAt: row.created_at,
         modifiedAt: row.updated_at && row.updated_at !== row.created_at ? row.updated_at : null,
       },
@@ -600,19 +632,31 @@ async function resolveEntity(type, id) {
     const image = row.hero_img || null;
     const mainPhotos = row.build_data && Array.isArray(row.build_data.mainPhotos) ? row.build_data.mainPhotos : [];
     const heroAlt = findPhotoAlt(mainPhotos, image);
-    let author = null;
-    if (row.user_id) {
-      const prof = await supabaseFetch(
-        "profiles",
-        `id=eq.${encodeURIComponent(row.user_id)}&select=full_name,handle,avatar_url&limit=1`
-      );
-      if (prof) author = { name: prof.full_name || prof.handle || "Owner", handle: prof.handle || "", avatarUrl: prof.avatar_url || null };
-    }
+    // Everything the owner actually wrote — mods, story, camper, photos —
+    // so the crawler sees the same page a member does (the SSR used to
+    // stop at "2025 Toyota 4Runner", which Google filed as thin).
+    const summary = summarizeBuildData(row.build_data);
+    const [profRow, tripRows, commentRows] = await Promise.all([
+      row.user_id ? supabaseFetch("profiles", `id=eq.${encodeURIComponent(row.user_id)}&select=full_name,handle,avatar_url&limit=1`) : Promise.resolve(null),
+      supabaseFetchAll("trip_reports", `build_id=eq.${encodeURIComponent(id)}&status=eq.published&select=name,slug,kind,visibility,distance_mi,elev_gain_ft,created_at&order=created_at.desc&limit=20`),
+      supabaseFetchAll("build_comments", `build_id=eq.${encodeURIComponent(id)}&select=id&limit=500`),
+    ]);
+    const author = profRow ? { name: profRow.full_name || profRow.handle || "Owner", handle: profRow.handle || "", avatarUrl: profRow.avatar_url || null } : null;
+    const trips = (tripRows || []).filter(t => t && t.slug && (t.kind !== "plan" || t.visibility === "public") && t.kind !== "gear_drop_run");
+    const commentCount = Array.isArray(commentRows) ? commentRows.length : 0;
+    const hasPhotos = !!image || summary.photos.length > 0;
+    const thin = !hasPhotos && !summary.story && summary.modCount === 0;
+    const modsBlurb = summary.mods.slice(0, 4).map(c => `${c.label}: ${c.items.map(i => i.value).join(", ")}`).join(" · ");
+    const description = summary.story
+      ? summary.story.slice(0, 200)
+      : (modsBlurb ? `${sub ? sub + " · " : ""}${summary.modCount} mod${summary.modCount === 1 ? "" : "s"} — ${modsBlurb}`.slice(0, 200) : (sub ? `${sub} · Overlanding build on Trailhub.` : "Overlanding build on Trailhub."));
     return {
       title: `${row.name || sub || "Build"} · Trailhub`,
-      description: sub ? `${sub} · Overlanding build on Trailhub.` : "Overlanding build on Trailhub.",
+      description,
       image,
       imageAlt: heroAlt || `${row.name || sub} overlanding build photo`,
+      // Nothing written yet — year/make/model alone isn't a page worth indexing.
+      noindex: thin,
       jsonLd: {
         kind: "Build",
         name: row.name,
@@ -624,6 +668,13 @@ async function resolveEntity(type, id) {
         createdAt: row.created_at,
         modifiedAt: row.updated_at && row.updated_at !== row.created_at ? row.updated_at : null,
         author,
+        story: summary.story,
+        mods: summary.mods,
+        modCount: summary.modCount,
+        camper: summary.camper,
+        photos: summary.photos,
+        trips,
+        commentCount,
       },
       breadcrumb: {
         items: [
@@ -999,6 +1050,58 @@ async function resolveEntity(type, id) {
   // the latest ~50 items as a dense grid of internal links so crawlers can
   // walk from one page to every entity of the collection. Also gives the
   // sitemap a canonical parent for each detail URL.
+  if (type === "forum-index") {
+    // Forum home — one card per subcategory that has threads, grouped by
+    // category order, so `/forum` is a self-canonical hub instead of the
+    // SPA shell (whose canonical pointed at `/`, making the forum home a
+    // "duplicate of the homepage" in Search Console).
+    const [cats, subs, threadRows] = await Promise.all([
+      supabaseFetchAll("forum_categories", "select=id,slug,name,sort_order&order=sort_order.asc"),
+      supabaseFetchAll("forum_subcategories", "select=id,category_id,slug,name,sort_order&order=sort_order.asc"),
+      supabaseFetchAll("forum_threads", "hidden_at=is.null&select=subcategory_slug,title,slug,created_at&order=created_at.desc&limit=2000"),
+    ]);
+    const bySub = {};
+    (threadRows || []).forEach(t => { if (!t || !t.subcategory_slug) return; (bySub[t.subcategory_slug] = bySub[t.subcategory_slug] || []).push(t); });
+    const catById = {};
+    (cats || []).forEach(c => { catById[c.id] = c; });
+    const listItems = [];
+    (cats || []).forEach(c => {
+      (subs || []).filter(s => s.category_id === c.id).forEach(s => {
+        const threads = bySub[s.slug] || [];
+        if (threads.length === 0) return;
+        const latest = threads[0];
+        listItems.push({
+          url: `/forum/${s.slug}`,
+          title: s.name,
+          subtitle: c.name,
+          description: `${threads.length} thread${threads.length === 1 ? "" : "s"}${latest && latest.title ? ` · Latest: ${latest.title}` : ""}`,
+          image: null,
+          createdAt: latest ? latest.created_at : null,
+        });
+      });
+    });
+    return {
+      title: "Overlanding Forum · Trailhub",
+      description: "Trail reports, rig builds, gear talk, camper questions and marketplace listings from the Trailhub overlanding community.",
+      image: null,
+      imageAlt: "",
+      noindex: listItems.length === 0,
+      breadcrumb: { items: [{ name: "Trailhub", url: null }, { name: "Forum", url: null }] },
+      jsonLd: {
+        kind: "CollectionLanding",
+        title: "Overlanding Forum",
+        description: "Forum categories on Trailhub.",
+        items: listItems,
+      },
+      listSSR: {
+        kind: "forum",
+        heading: "Overlanding Forum",
+        intro: "Questions, trail reports, build threads and gear talk from Trailhub members. Pick a topic to browse its threads.",
+        items: listItems,
+        accent: "#C49A6C",
+      },
+    };
+  }
   if (type === "builds-index") {
     const items = await supabaseFetchAll(
       "builds",
@@ -1470,8 +1573,30 @@ function buildBuildSSR(b, canonicalUrl, origin) {
     { name: title },
   ], origin);
   const byline = ssrAuthorByline({ author: b.author, date: b.createdAt, accent });
+  const h2 = (t) => `<h2 style="font-size:20px;font-family:'Trebuchet MS',sans-serif;color:#fff;margin:28px 0 10px;line-height:1.3;font-weight:700;">${t}</h2>`;
   const vehicleRow = vehicle
-    ? `<div style="font-family:'Trebuchet MS',sans-serif;font-size:14px;color:#F5F2ED;margin:0 0 24px;padding:14px 16px;background:#1A1A1A;border-radius:10px;letter-spacing:0.3px;"><strong>${escapeHtml(vehicle)}</strong></div>`
+    ? `<div style="font-family:'Trebuchet MS',sans-serif;font-size:14px;color:#F5F2ED;margin:0 0 20px;padding:14px 16px;background:#1A1A1A;border-radius:10px;letter-spacing:0.3px;"><strong>${escapeHtml(vehicle)}</strong>${b.camper ? ` <span style="color:#8B7D6B;">·</span> ${escapeHtml([b.camper.make, b.camper.model].filter(Boolean).join(" "))} camper` : ""}</div>`
+    : "";
+  const storyBlock = b.story
+    ? h2("Build story") + `<p style="margin:0 0 8px;font-size:16px;color:#F5F2ED;line-height:1.65;white-space:pre-line;">${escapeHtml(b.story)}</p>`
+    : "";
+  const mods = Array.isArray(b.mods) ? b.mods : [];
+  const modsBlock = mods.length > 0
+    ? h2(`Mods (${b.modCount || mods.reduce((n, c) => n + c.items.length, 0)})`) + `<dl style="margin:0;display:grid;grid-template-columns:140px 1fr;gap:8px 14px;font-size:15px;">${mods.map(c => `<dt style="font-family:'Trebuchet MS',sans-serif;font-size:11px;letter-spacing:1px;color:${accent};font-weight:700;padding-top:3px;">${escapeHtml(c.label.toUpperCase())}</dt><dd style="margin:0;color:#F5F2ED;line-height:1.5;">${c.items.map(i => i.link ? `<a href="${escapeHtml(i.link)}" rel="nofollow noopener" target="_blank" style="color:#F5F2ED;text-decoration:underline;text-decoration-color:${accent};">${escapeHtml(i.value)}</a>` : escapeHtml(i.value)).join("<br>")}</dd>`).join("")}</dl>`
+    : "";
+  const camperBlock = b.camper
+    ? h2("Camper") + `<p style="margin:0;font-size:15px;color:#F5F2ED;line-height:1.5;">${escapeHtml([b.camper.make, b.camper.model].filter(Boolean).join(" "))}${b.camper.link ? ` · <a href="${escapeHtml(b.camper.link)}" rel="nofollow noopener" target="_blank" style="color:${accent};">details</a>` : ""}</p>`
+    : "";
+  const gallery = (Array.isArray(b.photos) ? b.photos : []).filter(p => p && p.url && p.url !== b.image).slice(0, 8);
+  const photosBlock = gallery.length > 0
+    ? h2("Photos") + `<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;">${gallery.map(p => `<img src="${escapeHtml(p.url)}" alt="${escapeHtml(p.alt || `${title} build photo`)}" loading="lazy" decoding="async" style="width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:8px;background:#1A1A1A;" />`).join("")}</div>`
+    : "";
+  const trips = Array.isArray(b.trips) ? b.trips : [];
+  const tripsBlock = trips.length > 0
+    ? h2(`Trips in this rig (${trips.length})`) + `<ul style="margin:0;padding-left:18px;color:#F5F2ED;font-size:15px;line-height:1.7;">${trips.map(t => `<li><a href="${origin}/${t.kind === "plan" ? "plans" : "trips"}/${escapeHtml(t.slug)}" style="color:#fff;text-decoration:underline;text-decoration-color:${accent};">${escapeHtml(t.name || "Trip")}</a>${t.distance_mi ? ` <span style="color:#8B7D6B;">· ${Math.round(Number(t.distance_mi))} mi</span>` : ""}${t.elev_gain_ft ? ` <span style="color:#8B7D6B;">· ${Math.round(Number(t.elev_gain_ft)).toLocaleString("en-US")} ft gain</span>` : ""}</li>`).join("")}</ul>`
+    : "";
+  const commentsLine = b.commentCount > 0
+    ? `<p style="margin:24px 0 0;font-family:'Trebuchet MS',sans-serif;font-size:12px;color:#8B7D6B;">${b.commentCount} comment${b.commentCount === 1 ? "" : "s"} from the community — open the build to read them.</p>`
     : "";
   return ssrArticleShell({
     title: escapeHtml(title),
@@ -1479,7 +1604,7 @@ function buildBuildSSR(b, canonicalUrl, origin) {
     byline,
     hero: b.image ? escapeHtml(b.image) : null,
     heroAlt: escapeHtml(`${title} overlanding build`),
-    body: vehicleRow,
+    body: vehicleRow + storyBlock + modsBlock + camperBlock + photosBlock + tripsBlock + commentsLine,
     accent,
     footerLabel: `Overlanding build on <a href="${origin}/" style="color:${accent};text-decoration:none;">Trailhub</a>.`,
   });
@@ -1807,6 +1932,7 @@ module.exports = async function handler(req, res) {
     type === "user" ? `/users/${handle.replace(/^@/, "")}` :
     type === "hq" ? `/hq` :
     type === "builds-index" ? `/builds` :
+    type === "forum-index" ? `/forum` :
     type === "trips-index" ? `/trips` :
     type === "spots-index" ? `/spots` : "/";
   const canonicalUrl = `${proto}://${host}${prettyPath}`;
@@ -1826,12 +1952,18 @@ module.exports = async function handler(req, res) {
     else if (type !== "hq" && !/-index$/.test(type)) notFound = true;
   }
   // Thin pages stay out of the index until they have content: empty forum
-  // categories, profiles with nothing posted, spots with no notes or photos.
+  // categories, profiles with nothing posted, builds with nothing written
+  // (resolver sets noindex), and camping spots WITHOUT a community
+  // contribution. Seeded OSM/Recreation.gov spots are name + coords, or a
+  // description copied verbatim from recreation.gov — Google treats those
+  // as duplicates and files them under "Crawled – currently not indexed",
+  // so only user-added spots and seeded spots members have added photos
+  // to are indexable. (Dec 2026 — was description-or-photos.)
   const userEmpty = type === "user" && meta.jsonLd && meta.jsonLd.contentCounts
     && Object.values(meta.jsonLd.contentCounts).reduce((a, b) => a + (Number(b) || 0), 0) === 0;
   const spotEmpty = type === "spot" && meta.jsonLd && meta.jsonLd.kind === "CampingSpot"
-    && !String(meta.jsonLd.description || "").trim()
-    && !(Array.isArray(meta.jsonLd.photos) && meta.jsonLd.photos.length > 0);
+    && !(meta.jsonLd.source === "user"
+      || (Array.isArray(meta.jsonLd.photos) && meta.jsonLd.photos.some(p => p && typeof p === "object" && p.added_by)));
   const noindex = notFound || !!meta.noindex || !!userEmpty || !!spotEmpty;
   if (notFound) meta = { ...DEFAULT_META, title: "Not found · Trailhub", description: "This page doesn't exist or was removed." };
 
@@ -2193,6 +2325,9 @@ module.exports = async function handler(req, res) {
       mainEntityOfPage: canonicalUrl,
       author: authorNode,
       about: vehicleEntity,
+      description: j.story ? j.story.slice(0, 300) : (Array.isArray(j.mods) && j.mods.length > 0 ? j.mods.map(c => `${c.label}: ${c.items.map(i => i.value).join(", ")}`).join(" · ").slice(0, 300) : undefined),
+      articleBody: [j.story, ...(Array.isArray(j.mods) ? j.mods.map(c => `${c.label}: ${c.items.map(i => i.value).join(", ")}`) : [])].filter(Boolean).join("\n") || undefined,
+      keywords: [j.make, j.model, "overland build", ...(Array.isArray(j.mods) ? j.mods.map(c => c.label.toLowerCase()) : [])].filter(Boolean).join(", "),
       publisher: {
         "@type": "Organization",
         name: "Trailhub",
@@ -2388,7 +2523,7 @@ module.exports = async function handler(req, res) {
     ssrHtml = buildPostSSR(meta.article, canonicalUrl, origin);
   } else if (type === "user" && meta.profileSSR) {
     ssrHtml = buildProfileSSR(meta.profileSSR, canonicalUrl, origin);
-  } else if ((type === "builds-index" || type === "trips-index" || type === "spots-index") && meta.listSSR) {
+  } else if ((type === "builds-index" || type === "trips-index" || type === "spots-index" || type === "forum-index") && meta.listSSR) {
     ssrHtml = buildListingSSR(meta.listSSR, canonicalUrl, origin);
   }
   if (ssrHtml) {
